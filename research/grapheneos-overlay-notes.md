@@ -1,0 +1,67 @@
+# GrapheneOS overlay & permission considerations
+
+Date: 2026-06-10. Based on web research — verify against current GrapheneOS
+behavior on-device before committing to an architecture, since permission
+handling is exactly the kind of thing GrapheneOS tightens between releases.
+
+## SYSTEM_ALERT_WINDOW ("Display over other apps")
+
+- Standard Android permission for drawing overlay windows
+  (`TYPE_APPLICATION_OVERLAY`).
+- Since Android 12, apps can opt out of having overlays drawn over them via
+  `HIDE_OVERLAY_WINDOWS`, and the OS generally made overlays harder to grant
+  to reduce overlay-based malware/phishing.
+- A GrapheneOS discussion thread ("Cannot give app permission to 'Display
+  over other apps'") suggests there can be friction granting this on
+  GrapheneOS specifically — investigate the current state on-device:
+  Settings → Apps → [app] → Advanced/Permissions → "Display over other
+  apps" / "Appear on top". Confirm whether a sideloaded debug build can get
+  this permission at all, and whether any special toggle (e.g. enabling via
+  `adb shell appops set`) is needed during development.
+
+## Screenshot detection permissions
+
+- Android 14+ added `registerScreenCaptureCallback` which reportedly
+  requires no special permission for detecting that a screenshot was taken
+  (in your own activity's context — confirm whether it extends to detecting
+  screenshots taken in *other* apps, which is what we need).
+- Pre-Android 14 approach: `ContentObserver` on
+  `MediaStore.Images.Media.EXTERNAL_CONTENT_URI`, requires storage/media
+  read permissions (scoped storage rules apply — `READ_MEDIA_IMAGES` on
+  Android 13+).
+- Need to determine: on the target device's current GrapheneOS/Android
+  version, which mechanism actually fires reliably for screenshots taken
+  system-wide (not just within our own app), and what permissions GrapheneOS
+  requires/grants for it.
+
+## Accessibility Service (likely needed for scroll capture)
+
+- If scroll capture requires programmatically scrolling the foreground app
+  and capturing repeated frames, this likely means an `AccessibilityService`
+  with `canRetrieveWindowContent` and the ability to perform scroll
+  gestures/actions, plus a way to capture the screen content (e.g.
+  `MediaProjection` for screen capture, or accessibility node-based
+  rendering — MediaProjection is more likely to give pixel-accurate
+  captures).
+- `MediaProjection` requires user consent via a system dialog each time (or
+  can be made persistent depending on API level/foreground service setup) —
+  this is a standard Android permission, not GrapheneOS-specific, but the
+  UX of re-prompting needs consideration for a "feels instant" experience.
+- Accessibility services are heavily scrutinized by users for privacy
+  reasons (this audience cares a lot about that) — the app should be very
+  transparent about what the accessibility service does and does not do,
+  and ideally make it optional (crop-only mode without scroll capture should
+  work without granting accessibility access).
+
+## General GrapheneOS posture
+
+- GrapheneOS ships with stricter defaults around sensors, storage scoping,
+  and background activity than stock Android/Pixel OS, on top of standard
+  AOSP/Android privacy changes. Nothing found suggests these specific APIs
+  (ContentObserver, MediaProjection, Accessibility) are blocked outright,
+  but expect more explicit user-facing permission prompts and possibly
+  needing to explain to the user (in-app) why each permission is requested.
+- Recommend designing permission requests to be incremental and
+  purpose-scoped: e.g. base "crop on screenshot" feature requests minimal
+  permissions; "scroll capture" is an opt-in upgrade that requests
+  Accessibility/MediaProjection only when the user enables that feature.
