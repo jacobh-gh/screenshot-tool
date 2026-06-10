@@ -65,3 +65,23 @@ handling is exactly the kind of thing GrapheneOS tightens between releases.
   purpose-scoped: e.g. base "crop on screenshot" feature requests minimal
   permissions; "scroll capture" is an opt-in upgrade that requests
   Accessibility/MediaProjection only when the user enables that feature.
+
+## On-device verification results (2026-06-10, GrapheneOS 2026060101, Android 16 QPR2)
+
+- **Screenshot storage is per-profile.** A screenshot taken while a Private
+  Space app is foregrounded is saved to the *Private Space* user's (user 10)
+  `Pictures/Screenshots/`, NOT the main profile's. A main-profile MediaStore
+  observer never sees it, and main-profile apps cannot read Private Space
+  storage at all. The original "one main-profile observer covers everything"
+  assumption is therefore false.
+- **Resolution: dual install.** The same APK is installed in both profiles;
+  each instance observes its own profile's MediaStore and all data stays
+  within its profile (no cross-boundary access in either direction).
+  Sideloaded apps do NOT appear in Private Space Settings → "Install
+  available apps" (that list only covers store-installed apps); use
+  `adb shell pm install-existing --user 10 dev.jacob.screenshottoolbar`
+  after the normal `adb install` instead. Runtime permissions must be
+  granted per profile (`pm grant --user 10 ...`).
+- **Detection verified in both profiles**: a real system screenshot
+  (`input keyevent KEYCODE_SYSRQ`) fires exactly one detection event in the
+  owning profile's service instance, within ~1 second.
