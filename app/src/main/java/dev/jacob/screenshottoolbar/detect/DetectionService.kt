@@ -15,6 +15,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import dev.jacob.screenshottoolbar.R
+import dev.jacob.screenshottoolbar.popup.PopupPresenter
 
 class DetectionService : Service() {
 
@@ -105,8 +106,9 @@ class DetectionService : Service() {
         }
     }
 
-    /** Hook for the popup layer; Task 6 fills this in. */
-    private fun onScreenshot(uri: Uri) = Unit
+    private fun onScreenshot(uri: Uri) {
+        PopupPresenter.show(this, uri)
+    }
 
     override fun onDestroy() {
         contentResolver.unregisterContentObserver(observer)
