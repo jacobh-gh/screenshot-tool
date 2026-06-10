@@ -18,6 +18,47 @@ class CropMathTest {
     }
 
     @Test
+    fun hitTestFindsEdges() {
+        val rect = CropRect(10f, 10f, 90f, 190f)
+        assertEquals(Handle.LEFT, CropMath.hitTest(rect, 12f, 100f, 10f))
+        assertEquals(Handle.RIGHT, CropMath.hitTest(rect, 88f, 100f, 10f))
+        assertEquals(Handle.TOP, CropMath.hitTest(rect, 50f, 12f, 10f))
+        assertEquals(Handle.BOTTOM, CropMath.hitTest(rect, 50f, 188f, 10f))
+    }
+
+    @Test
+    fun cornersWinOverEdges() {
+        val rect = CropRect(10f, 10f, 90f, 190f)
+        assertEquals(Handle.TOP_LEFT, CropMath.hitTest(rect, 12f, 12f, 10f))
+    }
+
+    @Test
+    fun dragEdgeResizesOneSideOnly() {
+        val rect = CropRect(10f, 10f, 90f, 190f)
+        assertEquals(
+            CropRect(20f, 10f, 90f, 190f),
+            CropMath.drag(rect, Handle.LEFT, 10f, 50f, bounds, 20f),
+        )
+        assertEquals(
+            CropRect(10f, 10f, 90f, 180f),
+            CropMath.drag(rect, Handle.BOTTOM, 50f, -10f, bounds, 20f),
+        )
+    }
+
+    @Test
+    fun dragEdgeRespectsMinSizeAndBounds() {
+        val rect = CropRect(10f, 10f, 90f, 190f)
+        assertEquals(
+            CropRect(10f, 10f, 30f, 190f),
+            CropMath.drag(rect, Handle.RIGHT, -500f, 0f, bounds, 20f),
+        )
+        assertEquals(
+            CropRect(10f, 0f, 90f, 190f),
+            CropMath.drag(rect, Handle.TOP, 0f, -500f, bounds, 20f),
+        )
+    }
+
+    @Test
     fun hitTestInsideAndOutside() {
         val rect = CropRect(10f, 10f, 90f, 190f)
         assertEquals(Handle.INSIDE, CropMath.hitTest(rect, 50f, 100f, 10f))

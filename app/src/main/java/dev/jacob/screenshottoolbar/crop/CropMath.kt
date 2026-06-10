@@ -12,19 +12,28 @@ data class CropRect(val left: Float, val top: Float, val right: Float, val botto
 /** Crop region in image pixel coordinates. */
 data class ImageRect(val x: Int, val y: Int, val width: Int, val height: Int)
 
-enum class Handle { TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT, INSIDE }
+enum class Handle { TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT, LEFT, TOP, RIGHT, BOTTOM, INSIDE }
 
 object CropMath {
 
-    /** Which handle (or the interior) a touch at (x, y) grabs, or null. Corners win over INSIDE. */
+    /**
+     * Which handle (or the interior) a touch at (x, y) grabs, or null.
+     * Corners win over edges, edges win over INSIDE.
+     */
     fun hitTest(rect: CropRect, x: Float, y: Float, touchRadius: Float): Handle? {
         fun near(px: Float, py: Float) = abs(x - px) <= touchRadius && abs(y - py) <= touchRadius
+        val withinX = x in rect.left..rect.right
+        val withinY = y in rect.top..rect.bottom
         return when {
             near(rect.left, rect.top) -> Handle.TOP_LEFT
             near(rect.right, rect.top) -> Handle.TOP_RIGHT
             near(rect.left, rect.bottom) -> Handle.BOTTOM_LEFT
             near(rect.right, rect.bottom) -> Handle.BOTTOM_RIGHT
-            x in rect.left..rect.right && y in rect.top..rect.bottom -> Handle.INSIDE
+            withinY && abs(x - rect.left) <= touchRadius -> Handle.LEFT
+            withinY && abs(x - rect.right) <= touchRadius -> Handle.RIGHT
+            withinX && abs(y - rect.top) <= touchRadius -> Handle.TOP
+            withinX && abs(y - rect.bottom) <= touchRadius -> Handle.BOTTOM
+            withinX && withinY -> Handle.INSIDE
             else -> null
         }
     }
@@ -57,6 +66,18 @@ object CropMath {
         )
         Handle.BOTTOM_RIGHT -> rect.copy(
             right = (rect.right + dx).coerceIn(rect.left + minSize, bounds.right),
+            bottom = (rect.bottom + dy).coerceIn(rect.top + minSize, bounds.bottom),
+        )
+        Handle.LEFT -> rect.copy(
+            left = (rect.left + dx).coerceIn(bounds.left, rect.right - minSize),
+        )
+        Handle.RIGHT -> rect.copy(
+            right = (rect.right + dx).coerceIn(rect.left + minSize, bounds.right),
+        )
+        Handle.TOP -> rect.copy(
+            top = (rect.top + dy).coerceIn(bounds.top, rect.bottom - minSize),
+        )
+        Handle.BOTTOM -> rect.copy(
             bottom = (rect.bottom + dy).coerceIn(rect.top + minSize, bounds.bottom),
         )
     }

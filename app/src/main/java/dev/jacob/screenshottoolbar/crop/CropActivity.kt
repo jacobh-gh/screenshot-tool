@@ -171,6 +171,9 @@ class CropActivity : ComponentActivity() {
 private class CropState {
     var displayed: CropRect? = null
     var crop by mutableStateOf(CropRect(0f, 0f, 0f, 0f))
+
+    /** Until the user touches the crop, the default rect keeps tracking layout/inset changes. */
+    var userAdjusted = false
 }
 
 @Composable
@@ -207,14 +210,17 @@ fun CropScreen(
                 (containerH + dispH) / 2f,
             )
             val touchRadius = with(LocalDensity.current) { 24.dp.toPx() }
-            if (state.displayed != displayed) {
-                state.displayed = displayed
+            state.displayed = displayed
+            if (!state.userAdjusted) {
                 // Default crop excludes the screenshot's own status-bar strip —
                 // usually unwanted. Dragging the top handle up re-includes it.
-                val statusStripDp = statusBarPx * (displayed.height / bitmap.height)
-                val defaultTop = (displayed.top + statusStripDp)
+                // Recomputed on every recomposition (insets can arrive after the
+                // first frame) until the user adjusts the crop themselves.
+                val statusStrip = statusBarPx * (displayed.height / bitmap.height)
+                val defaultTop = (displayed.top + statusStrip)
                     .coerceAtMost(displayed.bottom - touchRadius * 2)
-                state.crop = CropRect(displayed.left, defaultTop, displayed.right, displayed.bottom)
+                val default = CropRect(displayed.left, defaultTop, displayed.right, displayed.bottom)
+                if (state.crop != default) state.crop = default
             }
             var activeHandle by remember { mutableStateOf<Handle?>(null) }
 
@@ -223,6 +229,7 @@ fun CropScreen(
                     detectDragGestures(
                         onDragStart = { pos ->
                             activeHandle = CropMath.hitTest(state.crop, pos.x, pos.y, touchRadius)
+                            if (activeHandle != null) state.userAdjusted = true
                         },
                         onDrag = { change, drag ->
                             change.consume()
@@ -260,6 +267,14 @@ fun CropScreen(
                 ).forEach { (hx, hy) ->
                     drawCircle(Color.White, radius = 8.dp.toPx(), center = Offset(hx, hy))
                 }
+                val midX = (crop.left + crop.right) / 2f
+                val midY = (crop.top + crop.bottom) / 2f
+                listOf(
+                    midX to crop.top, midX to crop.bottom,
+                    crop.left to midY, crop.right to midY,
+                ).forEach { (hx, hy) ->
+                    drawCircle(Color.White, radius = 5.dp.toPx(), center = Offset(hx, hy))
+                }
             }
         }
 
@@ -278,6 +293,7 @@ fun CropScreen(
                             selected = false,
                             onClick = {
                                 state.displayed?.let { d ->
+                                    state.userAdjusted = true
                                     state.crop = if (aspect == null) d else CropMath.aspectRect(d, aspect)
                                 }
                             },
