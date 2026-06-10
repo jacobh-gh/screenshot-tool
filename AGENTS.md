@@ -83,12 +83,15 @@ actually feasible once you prototype:
 ```
 screenshot-toolbar/
 ├── AGENTS.md              # this file
+├── README.md              # what it does, build/install, permissions
 ├── research/
 │   ├── market-research.md         # existing apps surveyed, gaps found
 │   ├── samsung-ux-reference.md     # detailed Samsung One UI behavior notes
-│   └── grapheneos-overlay-notes.md # overlay/permission considerations
-└── app/                    # (not yet created) Android app source
+│   └── grapheneos-overlay-notes.md # overlay/permissions + on-device findings
+└── app/                    # Android app source (phase 1: detect → popup → crop)
 ```
 
-No code has been written yet — this is purely scaffolding + research notes
-for the frontier agent to pick up.
+Phase 1 (detect → popup → inline crop, dual-profile install for Private
+Space) is implemented; see README.md. Phase 2 (scroll capture) has not been
+started. Design spec: `docs/superpowers/specs/2026-06-10-screenshot-toolbar-design.md`
+(repo root).
