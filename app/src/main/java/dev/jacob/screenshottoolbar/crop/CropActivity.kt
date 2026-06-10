@@ -21,8 +21,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -183,8 +186,15 @@ fun CropScreen(
     val state = remember { CropState() }
     val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
 
-    Column(Modifier.fillMaxSize().background(Color.Black).navigationBarsPadding()) {
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+    val statusBarPx = WindowInsets.statusBars.getTop(LocalDensity.current).toFloat()
+
+    Column(
+        Modifier.fillMaxSize().background(Color.Black)
+            .statusBarsPadding().navigationBarsPadding()
+    ) {
+        // The margin keeps corner handles away from the screen edges so
+        // they're grabbable without moving the frame first.
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(16.dp)) {
             val containerW = constraints.maxWidth.toFloat()
             val containerH = constraints.maxHeight.toFloat()
             val scale = min(containerW / bitmap.width, containerH / bitmap.height)
@@ -196,11 +206,16 @@ fun CropScreen(
                 (containerW + dispW) / 2f,
                 (containerH + dispH) / 2f,
             )
+            val touchRadius = with(LocalDensity.current) { 24.dp.toPx() }
             if (state.displayed != displayed) {
                 state.displayed = displayed
-                state.crop = displayed
+                // Default crop excludes the screenshot's own status-bar strip —
+                // usually unwanted. Dragging the top handle up re-includes it.
+                val statusStripDp = statusBarPx * (displayed.height / bitmap.height)
+                val defaultTop = (displayed.top + statusStripDp)
+                    .coerceAtMost(displayed.bottom - touchRadius * 2)
+                state.crop = CropRect(displayed.left, defaultTop, displayed.right, displayed.bottom)
             }
-            val touchRadius = with(LocalDensity.current) { 24.dp.toPx() }
             var activeHandle by remember { mutableStateOf<Handle?>(null) }
 
             Canvas(
