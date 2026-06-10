@@ -1,0 +1,111 @@
+package dev.jacob.screenshottoolbar.popup
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.util.Size
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+
+/**
+ * Floating One-UI-style toolbar shown over whatever app is open.
+ * Requires SYSTEM_ALERT_WINDOW; caller checks that. Falls back to the
+ * notification popup if the window can't be added.
+ */
+class OverlayToolbar(private val context: Context) {
+
+    fun show(uri: Uri) {
+        val wm = context.getSystemService(WindowManager::class.java)
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(0xEE202124.toInt())
+            }
+        }
+
+        val handler = Handler(Looper.getMainLooper())
+        var removed = false
+        val dismiss = {
+            if (!removed) {
+                removed = true
+                runCatching { wm.removeView(root) }
+            }
+        }
+
+        val thumb = ImageView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(12) }
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            runCatching {
+                setImageBitmap(context.contentResolver.loadThumbnail(uri, Size(256, 256), null))
+            }
+        }
+        root.addView(thumb)
+
+        fun addButton(iconRes: Int, desc: String, onClick: () -> Unit) {
+            root.addView(ImageButton(context).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                setImageResource(iconRes)
+                background = null
+                contentDescription = desc
+                setColorFilter(0xFFFFFFFF.toInt())
+                setOnClickListener {
+                    onClick()
+                    dismiss()
+                }
+            })
+        }
+
+        addButton(android.R.drawable.ic_menu_share, "Share") {
+            context.startActivity(
+                Intent.createChooser(
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = "image/png"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    },
+                    null,
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+        addButton(android.R.drawable.ic_menu_delete, "Delete") {
+            context.startActivity(Intent(context, DeleteActivity::class.java).apply {
+                data = uri
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        }
+        addButton(android.R.drawable.ic_menu_close_clear_cancel, "Dismiss") { }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(96)
+        }
+
+        runCatching { wm.addView(root, params) }.onFailure {
+            Log.w("OverlayToolbar", "addView failed, falling back to notification", it)
+            NotificationPopup.show(context, uri)
+            return
+        }
+        handler.postDelayed({ dismiss() }, 6_000)
+    }
+}

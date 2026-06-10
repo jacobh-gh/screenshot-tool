@@ -1,7 +1,10 @@
 package dev.jacob.screenshottoolbar
 
 import android.Manifest
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -59,6 +62,14 @@ fun MainScreen() {
                 )
             )
         }) { Text("Grant permissions") }
+        Button(onClick = {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${context.packageName}"),
+                )
+            )
+        }) { Text("Allow display over other apps") }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Detection service", Modifier.weight(1f))
             Switch(checked = serviceRunning, onCheckedChange = { on ->
