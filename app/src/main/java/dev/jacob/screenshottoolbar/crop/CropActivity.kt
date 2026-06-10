@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -50,8 +51,12 @@ import java.io.File
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+/** A successfully saved result the user can still share from the crop screen. */
+data class SaveResult(val uri: Uri, val message: String)
+
 class CropActivity : ComponentActivity() {
 
+    private var result by mutableStateOf<SaveResult?>(null)
     private var pendingOverwrite: (() -> Unit)? = null
     private val writeLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -81,9 +86,12 @@ class CropActivity : ComponentActivity() {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 CropScreen(
                     bitmap = bitmap,
+                    result = result,
                     onSaveCopy = { saveCopy(bitmap, it) },
                     onOverwrite = { overwrite(uri, bitmap, it) },
                     onShare = { shareCropped(bitmap, it) },
+                    onShareResult = { r -> shareResult(r.uri) },
+                    onDone = { finish() },
                 )
             }
         }
@@ -111,8 +119,7 @@ class CropActivity : ComponentActivity() {
         values.clear()
         values.put(MediaStore.Images.Media.IS_PENDING, 0)
         contentResolver.update(outUri, values, null, null)
-        Toast.makeText(this, "Saved to Pictures/Cropped", Toast.LENGTH_SHORT).show()
-        finish()
+        result = SaveResult(outUri, "Saved to Pictures/Cropped")
     }
 
     private fun overwrite(uri: Uri, bitmap: Bitmap, r: ImageRect) {
@@ -120,11 +127,23 @@ class CropActivity : ComponentActivity() {
             contentResolver.openOutputStream(uri, "wt")?.use { out ->
                 cropped(bitmap, r).compress(Bitmap.CompressFormat.PNG, 100, out)
             }
-            Toast.makeText(this, "Screenshot overwritten", Toast.LENGTH_SHORT).show()
-            finish()
+            result = SaveResult(uri, "Screenshot overwritten")
         }
         val request = MediaStore.createWriteRequest(contentResolver, listOf(uri))
         writeLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
+    }
+
+    private fun shareResult(uri: Uri) {
+        startActivity(
+            Intent.createChooser(
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "image/png"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                },
+                null,
+            )
+        )
     }
 
     private fun shareCropped(bitmap: Bitmap, r: ImageRect) {
@@ -154,9 +173,12 @@ private class CropState {
 @Composable
 fun CropScreen(
     bitmap: Bitmap,
+    result: SaveResult?,
     onSaveCopy: (ImageRect) -> Unit,
     onOverwrite: (ImageRect) -> Unit,
     onShare: (ImageRect) -> Unit,
+    onShareResult: (SaveResult) -> Unit,
+    onDone: () -> Unit,
 ) {
     val state = remember { CropState() }
     val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
@@ -230,30 +252,46 @@ fun CropScreen(
             CropMath.toImageRect(state.crop, it, bitmap.width, bitmap.height)
         }
 
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            listOf("Free" to null, "1:1" to 1f, "4:3" to 4f / 3f, "16:9" to 16f / 9f)
-                .forEach { (label, aspect) ->
-                    FilterChip(
-                        selected = false,
-                        onClick = {
-                            state.displayed?.let { d ->
-                                state.crop = if (aspect == null) d else CropMath.aspectRect(d, aspect)
-                            }
-                        },
-                        label = { Text(label) },
-                    )
-                }
-        }
-        Row(
-            Modifier.fillMaxWidth().padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-        ) {
-            TextButton(onClick = { imageRect()?.let(onShare) }) { Text("Share") }
-            TextButton(onClick = { imageRect()?.let(onOverwrite) }) { Text("Overwrite") }
-            Button(onClick = { imageRect()?.let(onSaveCopy) }) { Text("Save copy") }
+        if (result == null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf("Free" to null, "1:1" to 1f, "4:3" to 4f / 3f, "16:9" to 16f / 9f)
+                    .forEach { (label, aspect) ->
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                state.displayed?.let { d ->
+                                    state.crop = if (aspect == null) d else CropMath.aspectRect(d, aspect)
+                                }
+                            },
+                            label = { Text(label) },
+                        )
+                    }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                TextButton(onClick = { imageRect()?.let(onShare) }) { Text("Share") }
+                TextButton(onClick = { imageRect()?.let(onOverwrite) }) { Text("Overwrite") }
+                Button(onClick = { imageRect()?.let(onSaveCopy) }) { Text("Save copy") }
+            }
+        } else {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("✓ ${result.message}", Modifier.weight(1f), color = Color.White)
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                TextButton(onClick = onDone) { Text("Done") }
+                Button(onClick = { onShareResult(result) }) { Text("Share") }
+            }
         }
     }
 }
