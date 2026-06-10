@@ -14,6 +14,7 @@ import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import dev.jacob.screenshottoolbar.crop.CropActivity
 
 /**
  * Floating One-UI-style toolbar shown over whatever app is open.
@@ -69,6 +70,12 @@ class OverlayToolbar(private val context: Context) {
             })
         }
 
+        addButton(android.R.drawable.ic_menu_crop, "Crop") {
+            context.startActivity(Intent(context, CropActivity::class.java).apply {
+                data = uri
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        }
         addButton(android.R.drawable.ic_menu_share, "Share") {
             context.startActivity(
                 Intent.createChooser(

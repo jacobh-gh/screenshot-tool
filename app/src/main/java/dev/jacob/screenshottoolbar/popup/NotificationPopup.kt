@@ -10,6 +10,7 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.util.Size
 import dev.jacob.screenshottoolbar.R
+import dev.jacob.screenshottoolbar.crop.CropActivity
 
 object NotificationPopup {
     private const val CHANNEL_ID = "screenshot_popup"
@@ -39,11 +40,17 @@ object NotificationPopup {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
+        val cropIntent = Intent(context, CropActivity::class.java).apply {
+            data = uri
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
         val builder = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher)
             .setContentTitle("Screenshot taken")
-            .setContentText("Share or delete")
+            .setContentText("Crop, share, or delete")
             .setAutoCancel(true)
+            .addAction(action(context, "Crop", cropIntent, notifId + 3))
             .addAction(action(context, "Share", shareIntent, notifId + 1))
             .addAction(action(context, "Delete", deleteIntent, notifId + 2))
         if (thumb != null) {
