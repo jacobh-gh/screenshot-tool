@@ -85,3 +85,26 @@ handling is exactly the kind of thing GrapheneOS tightens between releases.
 - **Detection verified in both profiles**: a real system screenshot
   (`input keyevent KEYCODE_SYSRQ`) fires exactly one detection event in the
   owning profile's service instance, within ~1 second.
+
+## System screenshot chrome — SystemUI ids (2026-06-11, GrapheneOS BP4A.260205.002 / Android 16)
+
+Discovered by dumping accessibility node trees while the screenshot preview is up:
+
+- Preview window root package: `com.android.systemui`.
+- Preview thumbnail: `com.android.systemui:id/screenshot_preview`
+  (ImageView, clickable, content-desc "Edit screenshot" — do NOT click, it
+  opens the editor). Animates from center toward bottom-left over ~1s.
+- Container: `com.android.systemui:id/screenshot_static`.
+- Action chips: `com.android.systemui:id/screenshot_actions` containing
+  LinearLayouts with content-desc "Share screenshot" / "Edit screenshot".
+- No dismiss button and no node exposing `ACTION_DISMISS`.
+
+**Dismissal that works:** `dispatchGesture` a fast horizontal fling on the
+preview rect toward the left screen edge (preview center → x=1, ~40ms).
+Gesture paths must stay on-screen — a negative end coordinate throws
+`IllegalArgumentException: Path bounds must not be negative` and crashes the
+service. The preview animates, so the dismiss is attempted at 250/800/1600ms
+to catch it. Verified: `screenshot_preview` node count goes 2 → 0 and only the
+app's own overlay toolbar remains. Fragile by nature (depends on these ids /
+fling behavior); gated behind a user toggle and only active while the app's
+DetectionService runs.
