@@ -14,7 +14,10 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -44,6 +47,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
@@ -51,6 +55,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import java.io.File
+import androidx.compose.ui.input.pointer.positionChanged
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -174,6 +179,12 @@ private class CropState {
 
     /** Until the user touches the crop, the default rect keeps tracking layout/inset changes. */
     var userAdjusted = false
+
+    /** View zoom (≥1) and pan, for fine cropping of long screenshots. The crop
+     *  rect itself stays in un-zoomed (base) display coords; zoom/pan only
+     *  affect how the image + overlay are drawn and how touches map back. */
+    var zoom by mutableStateOf(1f)
+    var pan by mutableStateOf(Offset.Zero)
 }
 
 @Composable
@@ -222,58 +233,95 @@ fun CropScreen(
                 val default = CropRect(displayed.left, defaultTop, displayed.right, displayed.bottom)
                 if (state.crop != default) state.crop = default
             }
-            var activeHandle by remember { mutableStateOf<Handle?>(null) }
+            // Pivot for the zoom transform: the container centre. A base
+            // (un-zoomed) point b is drawn at screen = (b - pivot)*zoom + pivot
+            // + pan; the inverse maps touches back to base coords so the crop
+            // math keeps working in a single, zoom-independent coordinate space.
+            val pivot = Offset(containerW / 2f, containerH / 2f)
+            fun toBase(screen: Offset): Offset =
+                (screen - pivot - state.pan) / state.zoom + pivot
+
+            // Keep pan within bounds so the image can't be dragged off-screen:
+            // at zoom z the image half-extends z× past the pivot, and the extra
+            // room to pan is (z-1)× the half-container in each axis.
+            fun clampPan(p: Offset, z: Float): Offset {
+                val maxX = (z - 1f) * containerW / 2f
+                val maxY = (z - 1f) * containerH / 2f
+                return Offset(p.x.coerceIn(-maxX, maxX), p.y.coerceIn(-maxY, maxY))
+            }
 
             Canvas(
                 Modifier.fillMaxSize().pointerInput(displayed) {
-                    detectDragGestures(
-                        onDragStart = { pos ->
-                            activeHandle = CropMath.hitTest(state.crop, pos.x, pos.y, touchRadius)
-                            if (activeHandle != null) state.userAdjusted = true
-                        },
-                        onDrag = { change, drag ->
-                            change.consume()
-                            activeHandle?.let {
+                    awaitEachGesture {
+                        val first = awaitFirstDown()
+                        // Decide the gesture's role from where the first finger
+                        // landed (in base coords): on a handle → adjust crop;
+                        // otherwise → pan/zoom the view.
+                        val startBase = toBase(first.position)
+                        val handle = CropMath.hitTest(state.crop, startBase.x, startBase.y, touchRadius)
+                        if (handle != null) state.userAdjusted = true
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            if (handle != null && pressed.size == 1) {
+                                // Single-finger handle drag: convert the screen
+                                // delta to base coords (divide by zoom).
+                                val d = panChange / state.zoom
                                 state.crop = CropMath.drag(
-                                    state.crop, it, drag.x, drag.y, displayed, touchRadius * 2
+                                    state.crop, handle, d.x, d.y, displayed, touchRadius * 2,
                                 )
+                            } else {
+                                // Pinch zoom and/or pan the view.
+                                val newZoom = (state.zoom * zoomChange).coerceIn(1f, 6f)
+                                state.zoom = newZoom
+                                state.pan = clampPan(state.pan + panChange, newZoom)
                             }
-                        },
-                        onDragEnd = { activeHandle = null },
-                    )
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        } while (true)
+                    }
                 }
             ) {
-                drawImage(
-                    imageBitmap,
-                    dstOffset = IntOffset(displayed.left.roundToInt(), displayed.top.roundToInt()),
-                    dstSize = IntSize(dispW.roundToInt(), dispH.roundToInt()),
-                )
-                val crop = state.crop
-                val dim = Color.Black.copy(alpha = 0.55f)
-                // Dim everything outside the crop rect (top/bottom/left/right strips).
-                drawRect(dim, Offset(0f, 0f), Size(size.width, crop.top))
-                drawRect(dim, Offset(0f, crop.bottom), Size(size.width, size.height - crop.bottom))
-                drawRect(dim, Offset(0f, crop.top), Size(crop.left, crop.height))
-                drawRect(dim, Offset(crop.right, crop.top), Size(size.width - crop.right, crop.height))
-                drawRect(
-                    Color.White,
-                    Offset(crop.left, crop.top),
-                    Size(crop.width, crop.height),
-                    style = Stroke(2.dp.toPx()),
-                )
-                listOf(
-                    crop.left to crop.top, crop.right to crop.top,
-                    crop.left to crop.bottom, crop.right to crop.bottom,
-                ).forEach { (hx, hy) ->
-                    drawCircle(Color.White, radius = 8.dp.toPx(), center = Offset(hx, hy))
-                }
-                val midX = (crop.left + crop.right) / 2f
-                val midY = (crop.top + crop.bottom) / 2f
-                listOf(
-                    midX to crop.top, midX to crop.bottom,
-                    crop.left to midY, crop.right to midY,
-                ).forEach { (hx, hy) ->
-                    drawCircle(Color.White, radius = 5.dp.toPx(), center = Offset(hx, hy))
+                withTransform({
+                    translate(state.pan.x, state.pan.y)
+                    scale(state.zoom, state.zoom, pivot = pivot)
+                }) {
+                    drawImage(
+                        imageBitmap,
+                        dstOffset = IntOffset(displayed.left.roundToInt(), displayed.top.roundToInt()),
+                        dstSize = IntSize(dispW.roundToInt(), dispH.roundToInt()),
+                    )
+                    val crop = state.crop
+                    val dim = Color.Black.copy(alpha = 0.55f)
+                    // Dim everything outside the crop rect (top/bottom/left/right strips).
+                    drawRect(dim, Offset(0f, 0f), Size(size.width, crop.top))
+                    drawRect(dim, Offset(0f, crop.bottom), Size(size.width, size.height - crop.bottom))
+                    drawRect(dim, Offset(0f, crop.top), Size(crop.left, crop.height))
+                    drawRect(dim, Offset(crop.right, crop.top), Size(size.width - crop.right, crop.height))
+                    // Stroke + handle sizes are divided by zoom so they keep a
+                    // constant on-screen thickness/radius as the view scales.
+                    drawRect(
+                        Color.White,
+                        Offset(crop.left, crop.top),
+                        Size(crop.width, crop.height),
+                        style = Stroke(2.dp.toPx() / state.zoom),
+                    )
+                    listOf(
+                        crop.left to crop.top, crop.right to crop.top,
+                        crop.left to crop.bottom, crop.right to crop.bottom,
+                    ).forEach { (hx, hy) ->
+                        drawCircle(Color.White, radius = 8.dp.toPx() / state.zoom, center = Offset(hx, hy))
+                    }
+                    val midX = (crop.left + crop.right) / 2f
+                    val midY = (crop.top + crop.bottom) / 2f
+                    listOf(
+                        midX to crop.top, midX to crop.bottom,
+                        crop.left to midY, crop.right to midY,
+                    ).forEach { (hx, hy) ->
+                        drawCircle(Color.White, radius = 5.dp.toPx() / state.zoom, center = Offset(hx, hy))
+                    }
                 }
             }
         }
@@ -300,6 +348,14 @@ fun CropScreen(
                             label = { Text(label) },
                         )
                     }
+                // Pinch to zoom for fine cropping; this resets back to fit.
+                if (state.zoom > 1f) {
+                    FilterChip(
+                        selected = true,
+                        onClick = { state.zoom = 1f; state.pan = Offset.Zero },
+                        label = { Text("Reset zoom") },
+                    )
+                }
             }
             Row(
                 Modifier.fillMaxWidth().padding(12.dp),
