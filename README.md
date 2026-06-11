@@ -42,7 +42,9 @@ Cropped copies are saved to `Pictures/Cropped/`; stitched long screenshots to
 ## Build & install
 
 ```bash
-source ../../scripts/android-env.sh   # adb + sdkmanager on PATH
+# Ensure the Android SDK platform-tools (adb) and cmdline-tools (sdkmanager)
+# are on PATH — e.g. export ANDROID_HOME=~/Android/Sdk and add
+# $ANDROID_HOME/platform-tools and $ANDROID_HOME/cmdline-tools/latest/bin.
 ./gradlew :app:assembleDebug
 # Install to the MAIN profile only. The --user 0 is REQUIRED: a bare
 # `adb install` re-propagates the app into Private Space (user 10), which
