@@ -40,6 +40,15 @@ class ToolbarAccessibilityService : AccessibilityService() {
         }
 
         /**
+         * Whether the accessibility-backed features (chrome dismiss, capture
+         * more) can actually run here: granted AND a live bound service exists.
+         * In the Private Space profile the service does not bind even when
+         * enabled, so `isGranted` is true but `instance` is null — this returns
+         * false there, letting the UI degrade honestly. See research notes.
+         */
+        fun isUsable(context: Context): Boolean = isGranted(context) && instance != null
+
+        /**
          * Add one more frame to the capture-more session for [seedUri] (the
          * original screenshot). Starts a session on first call. [onResult] gets
          * the running frame count and the stitched Uri once more frames exist.

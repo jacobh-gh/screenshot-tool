@@ -127,20 +127,32 @@ fun MainScreen() {
             )
         }
 
-        val accessibilityOn = remember(refresh) { ToolbarAccessibilityService.isGranted(context) }
+        val accessibilityGranted = remember(refresh) { ToolbarAccessibilityService.isGranted(context) }
+        val accessibilityUsable = remember(refresh) { ToolbarAccessibilityService.isUsable(context) }
+        // Enabled in settings but no live service: it isn't running. This is the
+        // permanent state in the Private Space (the service never binds there)
+        // and a transient state right after install before first bind.
+        val a11yEnabledNotActive = accessibilityGranted && !accessibilityUsable
         var hideChrome by remember { mutableStateOf(prefs.getBoolean("hide_system_chrome", false)) }
-        StatusRow("Accessibility (for capture more)", accessibilityOn) {
+        StatusRow(
+            if (a11yEnabledNotActive) "Accessibility (enabled, not active — N/A in Private Space)"
+            else "Accessibility (for capture more)",
+            accessibilityUsable,
+        ) {
             context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                if (accessibilityOn) "Hide system screenshot UI"
-                else "Hide system screenshot UI (needs accessibility)",
+                when {
+                    accessibilityUsable -> "Hide system screenshot UI"
+                    a11yEnabledNotActive -> "Hide system screenshot UI (accessibility not active)"
+                    else -> "Hide system screenshot UI (needs accessibility)"
+                },
                 Modifier.weight(1f),
             )
             Switch(
-                checked = hideChrome && accessibilityOn,
-                enabled = accessibilityOn,
+                checked = hideChrome && accessibilityUsable,
+                enabled = accessibilityUsable,
                 onCheckedChange = { on ->
                     hideChrome = on
                     prefs.edit().putBoolean("hide_system_chrome", on).apply()

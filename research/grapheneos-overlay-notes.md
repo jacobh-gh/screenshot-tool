@@ -126,3 +126,24 @@ Measured via a temporary accessibility-service probe (since removed):
   under-report scrollability.
 - Implication: a long page capture runs ~1.5 frames/sec; a 10-frame stitch is
   ~7s. A visible progress indicator is needed so that feels intentional.
+
+## Accessibility service does NOT bind in Private Space (2026-06-11)
+
+Verified on-device (GrapheneOS BP4A.260205.002 / Android 16): with the
+accessibility service enabled in the Private Space profile (user 10) —
+`enabled_accessibility_services` lists it and `accessibility_enabled=1` — the
+service still never connects in the user-10 process (`onServiceConnected` never
+fires there; only the main-profile user-0 instance connects). Force-stopping
+the user-10 app does not trigger a rebind. Confirmed behaviourally: the system
+screenshot chrome is NOT dismissed in Private Space even with the toggle on.
+
+Consequence: both accessibility-backed features — **system chrome dismiss** and
+**capture more** — are **main-profile only**. The Private Space app instance
+should present them as unavailable rather than offering a dead toggle/button.
+`takeScreenshot`/gesture scrolling require a live bound service, which Private
+Space doesn't provide, so this is a platform constraint, not an app bug.
+
+Note: `AccessibilityManager.getEnabledAccessibilityServiceList` reports the
+service as enabled in Private Space (reflecting the secure setting), so a true
+"is it usable here" check must also confirm the live service instance exists —
+enabled != bound in this profile.

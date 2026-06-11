@@ -90,7 +90,9 @@ class OverlayToolbar(private val context: Context) {
         // Each tap dismisses this toolbar, scrolls + captures one more frame
         // (so our UI isn't in the shot), then re-shows the toolbar on the
         // taller stitched image with an updated count.
-        if (ToolbarAccessibilityService.isGranted(context)) {
+        // Only offer "Capture more" where the service can actually run — not in
+        // the Private Space, where it's enabled but never binds.
+        if (ToolbarAccessibilityService.isUsable(context)) {
             addButton(android.R.drawable.ic_menu_add, "Capture more") {
                 handler.removeCallbacksAndMessages(null) // cancel auto-dismiss
                 val started = ToolbarAccessibilityService.captureMore(uri) { count, stitchedUri ->
