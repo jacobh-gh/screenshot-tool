@@ -108,3 +108,21 @@ to catch it. Verified: `screenshot_preview` node count goes 2 → 0 and only the
 app's own overlay toolbar remains. Fragile by nature (depends on these ids /
 fling behavior); gated behind a user toggle and only active while the app's
 DetectionService runs.
+
+## Capture-more prototype findings (2026-06-11, GrapheneOS BP4A.260205.002 / Android 16)
+
+Measured via a temporary accessibility-service probe (since removed):
+
+- **`AccessibilityService.takeScreenshot()`** completes in ~33ms but is
+  rate-limited: a second call <~600ms after the previous one fails with
+  `ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT` (code 3). Successful retries
+  land ~605ms after the prior call's start. **Use a ~700ms minimum interval
+  per frame** in the capture loop. No MediaProjection consent dialog and no
+  system screenshot chrome — silent, as desired.
+- **Scrolling:** `ACTION_SCROLL_FORWARD` on the largest scrollable node works
+  for both standard views (Settings `ScrollView`) and `WebView` (Vanadium /
+  Wikipedia both returned `true`). Node-scroll is the primary path; a
+  `dispatchGesture` swipe fallback is kept for custom views that
+  under-report scrollability.
+- Implication: a long page capture runs ~1.5 frames/sec; a 10-frame stitch is
+  ~7s. A visible progress indicator is needed so that feels intentional.
