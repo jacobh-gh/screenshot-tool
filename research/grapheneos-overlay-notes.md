@@ -127,23 +127,47 @@ Measured via a temporary accessibility-service probe (since removed):
 - Implication: a long page capture runs ~1.5 frames/sec; a 10-frame stitch is
   ~7s. A visible progress indicator is needed so that feels intentional.
 
-## Accessibility service does NOT bind in Private Space (2026-06-11)
+## Accessibility services only bind for the foreground user — never for the Private Space profile (2026-06-11)
 
-Verified on-device (GrapheneOS BP4A.260205.002 / Android 16): with the
-accessibility service enabled in the Private Space profile (user 10) —
-`enabled_accessibility_services` lists it and `accessibility_enabled=1` — the
-service still never connects in the user-10 process (`onServiceConnected` never
-fires there; only the main-profile user-0 instance connects). Force-stopping
-the user-10 app does not trigger a rebind. Confirmed behaviourally: the system
-screenshot chrome is NOT dismissed in Private Space even with the toggle on.
+**Definitive root cause** (GrapheneOS BP4A.260205.002 / Android 16), from
+`adb shell dumpsys accessibility`:
 
-Consequence: both accessibility-backed features — **system chrome dismiss** and
-**capture more** — are **main-profile only**. The Private Space app instance
-should present them as unavailable rather than offering a dead toggle/button.
-`takeScreenshot`/gesture scrolling require a live bound service, which Private
-Space doesn't provide, so this is a platform constraint, not an app bug.
+- User 0 (main): `Bound services: {Service[label=Screenshot Toolbar ...]}` —
+  enabled AND bound.
+- User 10 (Private Space): `Enabled services: {…ToolbarAccessibilityService}`
+  but `Bound services: {}` — enabled per settings, **never bound**.
 
-Note: `AccessibilityManager.getEnabledAccessibilityServiceList` reports the
-service as enabled in Private Space (reflecting the secure setting), so a true
-"is it usable here" check must also confirm the live service instance exists —
-enabled != bound in this profile.
+This is core Android accessibility architecture: `AccessibilityManagerService`
+binds accessibility services for the **foreground/primary user only**. A
+profile (Private Space, like a managed work profile) does not get its own
+accessibility service bound. Installing our app + enabling its a11y service in
+Private Space can never yield a live bound service there, and
+`takeScreenshot`/gesture scrolling (which need a bound service) can't run from
+the Private Space instance.
+
+NOT caused by: GrapheneOS exploit protection / MTE (irrelevant), the
+DetectionService "Volume external_primary not found" crash (fixed separately),
+or the private profile being stopped (that only applies when *locked*).
+
+`AccessibilityManager.getEnabledAccessibilityServiceList` reports the service
+as *enabled* in Private Space (it reads the secure setting), so a usable check
+must also confirm a live bound instance — hence
+`isUsable = isGranted && instance != null`.
+
+### Circumvention possibility (untested, complex)
+Accessibility operates on the whole foreground display, so the **main-profile
+(user 0) bound service can likely see and act on Private Space app windows**
+when one is foreground. In principle capture-more / chrome-dismiss for Private
+Space content could be driven by the user-0 service rather than a user-10
+instance. Caveats:
+- The trigger today is the user-10 DetectionService (Private Space screenshots
+  save to user-10 storage); bridging user-10 → the user-0 service is cross-user
+  IPC under GrapheneOS's strict profile isolation.
+- Per-feature prefs are per-user: "hide system chrome" toggled in the Private
+  Space app instance writes user-10 prefs, but the bound service reads user-0
+  prefs. This likely explains why chrome-dismiss appeared not to work in
+  Private Space — it was toggled in the wrong profile's instance. **Retest with
+  the toggle ON in the MAIN-profile app.**
+
+Current decision: keep both accessibility features **main-profile only** and
+degrade the Private Space UI honestly (no dead button/toggle).

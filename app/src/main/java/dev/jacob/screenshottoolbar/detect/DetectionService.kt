@@ -77,13 +77,23 @@ class DetectionService : Service() {
             MediaStore.Images.Media.IS_PENDING,
         )
         val rows = mutableListOf<MediaRow>()
-        contentResolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            projection,
-            "${MediaStore.Images.Media.DATE_ADDED} >= ?",
-            arrayOf((nowSec - 10).toString()),
-            "${MediaStore.Images.Media.DATE_ADDED} DESC",
-        )?.use { c ->
+        // The external volume can be transiently unavailable (e.g. while a
+        // profile is starting/stopping), which makes this query throw
+        // "Volume external_primary not found". Don't let that crash the
+        // service — just skip this change event.
+        val cursor = try {
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                "${MediaStore.Images.Media.DATE_ADDED} >= ?",
+                arrayOf((nowSec - 10).toString()),
+                "${MediaStore.Images.Media.DATE_ADDED} DESC",
+            )
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "MediaStore query failed (volume unavailable?), skipping", e)
+            return
+        }
+        cursor?.use { c ->
             val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val pathCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)
             val dateCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
