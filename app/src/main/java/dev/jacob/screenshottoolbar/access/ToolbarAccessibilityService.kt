@@ -26,7 +26,18 @@ class ToolbarAccessibilityService : AccessibilityService() {
         var instance: ToolbarAccessibilityService? = null
             private set
 
-        val isEnabled: Boolean get() = instance != null
+        /**
+         * Whether our accessibility service is granted, per the system — works
+         * across processes and profiles (Private Space), unlike a static
+         * instance check which only reflects the current process. Used for the
+         * status row and to decide whether to offer "Capture more".
+         */
+        fun isGranted(context: Context): Boolean {
+            val am = context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+            return am.getEnabledAccessibilityServiceList(
+                android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK
+            ).any { it.resolveInfo.serviceInfo.packageName == context.packageName }
+        }
 
         /**
          * Add one more frame to the capture-more session for [seedUri] (the

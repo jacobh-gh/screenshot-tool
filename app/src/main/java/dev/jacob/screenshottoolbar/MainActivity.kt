@@ -127,7 +127,7 @@ fun MainScreen() {
             )
         }
 
-        val accessibilityOn = remember(refresh) { ToolbarAccessibilityService.isEnabled }
+        val accessibilityOn = remember(refresh) { ToolbarAccessibilityService.isGranted(context) }
         var hideChrome by remember { mutableStateOf(prefs.getBoolean("hide_system_chrome", false)) }
         StatusRow("Accessibility (for capture more)", accessibilityOn) {
             context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
