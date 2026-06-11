@@ -45,6 +45,24 @@ class StitcherTest {
     }
 
     @Test
+    fun bandOverlapIgnoresStickyTopChrome() {
+        // Sticky top 30 rows identical in both frames; content scrolled by 40.
+        // findOverlap (from next[0]) would be defeated by the sticky band that
+        // doesn't match prev's scrolled content; findScrollOffset must not be.
+        val prev = Frame(IntArray(200) { if (it < 30) 7 else it }, 200)
+        val next = Frame(IntArray(200) { if (it < 30) 7 else it + 40 }, 200)
+        // content row r (>=30) of next equals content row r+40 of prev → offset 40.
+        assertEquals(40, Stitcher.findScrollOffset(prev, next, topMargin = 30, bottomMargin = 0, minMatch = 20, tolerance = 0))
+    }
+
+    @Test
+    fun bandOverlapNullWhenNoScroll() {
+        val prev = Frame(IntArray(200) { if (it < 30) 7 else it }, 200)
+        val next = Frame(IntArray(200) { if (it < 30) 7 else it }, 200)
+        assertNull(Stitcher.findScrollOffset(prev, next, topMargin = 30, bottomMargin = 0, minMatch = 20, tolerance = 0))
+    }
+
+    @Test
     fun detectsStaticTopAndBottomChrome() {
         // 5 rows of identical top chrome, 3 of identical bottom, middle varies.
         fun frame(mid: Int) = Frame(

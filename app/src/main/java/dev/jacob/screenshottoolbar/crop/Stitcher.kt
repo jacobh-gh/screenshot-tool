@@ -48,6 +48,42 @@ object Stitcher {
         return best
     }
 
+    /**
+     * Scroll offset between two real frames, robust to sticky headers/bars:
+     * matches a content band of [prev] (excluding [topMargin]/[bottomMargin])
+     * against [next] at each candidate offset, scoring by how many band rows
+     * align within tolerance. Returns the offset with the most matches (>=
+     * [minMatch]), or null if nothing aligns better than the no-scroll case.
+     */
+    fun findScrollOffset(
+        prev: Frame,
+        next: Frame,
+        topMargin: Int,
+        bottomMargin: Int,
+        minMatch: Int,
+        tolerance: Int,
+    ): Int? {
+        val bandTop = topMargin
+        val bandBottom = prev.height - bottomMargin
+        if (bandBottom - bandTop < minMatch) return null
+        var best: Int? = null
+        var bestMatches = minMatch - 1
+        // offset > 0 (must scroll); cap so the band still fits within next.
+        for (offset in 1..(prev.height - 1)) {
+            var matches = 0
+            for (r in bandTop until bandBottom) {
+                val nr = r - offset
+                if (nr < topMargin || nr >= next.height - bottomMargin) continue
+                if (abs(prev.rows[r] - next.rows[nr]) <= tolerance) matches++
+            }
+            if (matches > bestMatches) {
+                bestMatches = matches
+                best = offset
+            }
+        }
+        return best
+    }
+
     /** Sum of per-row abs differences, or null if any row exceeds tolerance. */
     private fun rowError(
         a: Frame, aStart: Int,

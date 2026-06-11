@@ -5,11 +5,13 @@ import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.graphics.Path
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Toast
 import dev.jacob.screenshottoolbar.detect.DetectionService
 
 class ToolbarAccessibilityService : AccessibilityService() {
@@ -25,9 +27,23 @@ class ToolbarAccessibilityService : AccessibilityService() {
             private set
 
         val isEnabled: Boolean get() = instance != null
+
+        /**
+         * Add one more frame to the capture-more session for [seedUri] (the
+         * original screenshot). Starts a session on first call. [onResult] gets
+         * the running frame count and the stitched Uri once more frames exist.
+         */
+        fun captureMore(seedUri: Uri, onResult: (frameCount: Int, stitchedUri: Uri?) -> Unit): Boolean {
+            val svc = instance ?: return false
+            svc.captureMore(seedUri, onResult)
+            return true
+        }
+
+        fun hasActiveSession(): Boolean = instance?.session != null
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private var session: ScrollCaptureSession? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -103,5 +119,36 @@ class ToolbarAccessibilityService : AccessibilityService() {
             null,
         )
         return true
+    }
+
+    // ---- Capture more (incremental) ----
+
+    /**
+     * Add one frame to the capture-more session, then stitch + save. The first
+     * call captures the current screen as the base; later calls scroll a
+     * partial step and capture again. [onResult] gets the running frame count
+     * and the stitched image Uri (saved to Pictures/Screenshots, replacing the
+     * previous stitched file so we don't accumulate). The caller dismisses the
+     * popup before calling, so no UI of ours pollutes the captured frames.
+     */
+    private fun captureMore(seedUri: Uri, onResult: (Int, Uri?) -> Unit) {
+        val first = session == null
+        if (first) session = ScrollCaptureSession(this)
+        val s = session ?: return
+        val handle: (Int, Boolean) -> Unit = { count, advanced ->
+            handler.post {
+                if (!advanced && count >= 2) {
+                    Toast.makeText(this, "Reached the end", Toast.LENGTH_SHORT).show()
+                }
+                onResult(count, s.saveStitchedReplacing())
+            }
+        }
+        if (first) {
+            // First tap: grab the current screen as the base frame, then scroll
+            // and grab one more, so a single tap yields a real 2-frame capture.
+            s.captureFirst { s.captureMore(handle) }
+        } else {
+            s.captureMore(handle)
+        }
     }
 }

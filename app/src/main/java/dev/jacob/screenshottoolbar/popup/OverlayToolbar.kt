@@ -14,6 +14,8 @@ import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.TextView
+import dev.jacob.screenshottoolbar.access.ToolbarAccessibilityService
 import dev.jacob.screenshottoolbar.crop.CropActivity
 
 /**
@@ -23,7 +25,7 @@ import dev.jacob.screenshottoolbar.crop.CropActivity
  */
 class OverlayToolbar(private val context: Context) {
 
-    fun show(uri: Uri) {
+    fun show(uri: Uri, captureCount: Int = 1) {
         val wm = context.getSystemService(WindowManager::class.java)
         val density = context.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
@@ -56,6 +58,14 @@ class OverlayToolbar(private val context: Context) {
         }
         root.addView(thumb)
 
+        if (captureCount > 1) {
+            root.addView(TextView(context).apply {
+                text = "×$captureCount"
+                setTextColor(0xFFFFFFFF.toInt())
+                setPadding(0, 0, dp(8), 0)
+            })
+        }
+
         fun addButton(iconRes: Int, desc: String, onClick: () -> Unit) {
             root.addView(ImageButton(context).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
@@ -75,6 +85,20 @@ class OverlayToolbar(private val context: Context) {
                 data = uri
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             })
+        }
+        // "Capture more" only when the accessibility service is connected.
+        // Each tap dismisses this toolbar, scrolls + captures one more frame
+        // (so our UI isn't in the shot), then re-shows the toolbar on the
+        // taller stitched image with an updated count.
+        if (ToolbarAccessibilityService.isEnabled) {
+            addButton(android.R.drawable.ic_menu_add, "Capture more") {
+                handler.removeCallbacksAndMessages(null) // cancel auto-dismiss
+                ToolbarAccessibilityService.captureMore(uri) { count, stitchedUri ->
+                    handler.post {
+                        OverlayToolbar(context).show(stitchedUri ?: uri, count)
+                    }
+                }
+            }
         }
         addButton(android.R.drawable.ic_menu_share, "Share") {
             context.startActivity(
