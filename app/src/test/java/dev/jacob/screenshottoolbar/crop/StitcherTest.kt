@@ -1,0 +1,119 @@
+package dev.jacob.screenshottoolbar.crop
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StitcherTest {
+
+    /** Frame whose row i has luminance hash = base + i (monotonic, easy to reason about). */
+    private fun ramp(base: Int, height: Int) =
+        Frame(IntArray(height) { base + it }, height)
+
+    @Test
+    fun findsCleanOverlap() {
+        // prev rows 0..99 ; next starts at row 60 of prev (40-row overlap)
+        val prev = ramp(0, 100)
+        val next = ramp(60, 100)
+        // next's top (value 60) sits at prev row 60.
+        assertEquals(60, Stitcher.findOverlap(prev, next, minOverlap = 10, tolerance = 0))
+    }
+
+    @Test
+    fun findsOverlapWithinTolerance() {
+        val prev = ramp(0, 100)
+        val nextRows = IntArray(100) { 60 + it + (if (it % 5 == 0) 1 else 0) } // small noise
+        val next = Frame(nextRows, 100)
+        val offset = Stitcher.findOverlap(prev, next, minOverlap = 10, tolerance = 2)
+        assertEquals(60, offset)
+    }
+
+    @Test
+    fun returnsNullWhenIdentical() {
+        // Content didn't scroll: next == prev. No forward progress → null (end of content).
+        val prev = ramp(0, 100)
+        val next = ramp(0, 100)
+        assertNull(Stitcher.findOverlap(prev, next, minOverlap = 10, tolerance = 0))
+    }
+
+    @Test
+    fun returnsNullWhenNoCredibleMatch() {
+        val prev = ramp(0, 100)
+        val next = ramp(1000, 100) // totally different content
+        assertNull(Stitcher.findOverlap(prev, next, minOverlap = 10, tolerance = 0))
+    }
+
+    @Test
+    fun detectsStaticTopAndBottomChrome() {
+        // 5 rows of identical top chrome, 3 of identical bottom, middle varies.
+        fun frame(mid: Int) = Frame(
+            IntArray(20) { r ->
+                when {
+                    r < 5 -> 7        // sticky header
+                    r >= 17 -> 9      // bottom bar
+                    else -> mid + r
+                }
+            },
+            20,
+        )
+        val frames = listOf(frame(100), frame(200), frame(300))
+        assertEquals(5 to 3, Stitcher.staticChrome(frames))
+    }
+
+    @Test
+    fun noStaticChromeWhenEverythingMoves() {
+        val frames = listOf(ramp(0, 20), ramp(50, 20), ramp(100, 20))
+        assertEquals(0 to 0, Stitcher.staticChrome(frames))
+    }
+
+    @Test
+    fun stitchPlanSingleFrameIsPassthrough() {
+        val plan = Stitcher.stitchPlan(listOf(ramp(0, 100)), minOverlap = 10, tolerance = 0)
+        assertEquals(listOf(CopyRange(frameIndex = 0, srcTop = 0, srcBottom = 100)), plan)
+    }
+
+    @Test
+    fun stitchPlanTwoOverlappingFrames() {
+        // frame0 full; frame1 contributes only the rows below the overlap.
+        val f0 = ramp(0, 100)
+        val f1 = ramp(60, 100) // overlap offset 60 → new rows are next[40..100]
+        val plan = Stitcher.stitchPlan(listOf(f0, f1), minOverlap = 10, tolerance = 0)
+        assertEquals(
+            listOf(
+                CopyRange(0, 0, 100),
+                CopyRange(1, 40, 100),
+            ),
+            plan,
+        )
+    }
+
+    @Test
+    fun stitchPlanStopsAtIdenticalFrame() {
+        // third frame identical to second → treated as end; not included.
+        val f0 = ramp(0, 100)
+        val f1 = ramp(60, 100)
+        val f2 = ramp(60, 100)
+        val plan = Stitcher.stitchPlan(listOf(f0, f1, f2), minOverlap = 10, tolerance = 0)
+        assertEquals(
+            listOf(
+                CopyRange(0, 0, 100),
+                CopyRange(1, 40, 100),
+            ),
+            plan,
+        )
+    }
+
+    @Test
+    fun stitchPlanExcludesStaticChromeFromInteriorFrames() {
+        // 5-row sticky header repeated; frames scroll by 10.
+        fun frame(mid: Int) = Frame(
+            IntArray(50) { r -> if (r < 5) 7 else mid + r },
+            50,
+        )
+        val plan = Stitcher.stitchPlan(listOf(frame(100), frame(110)), minOverlap = 5, tolerance = 0)
+        // First frame keeps its header; second frame's header rows are skipped.
+        assertEquals(0, plan[0].srcTop)
+        assertTrue("interior frame should start at or below the static header", plan[1].srcTop >= 5)
+    }
+}
