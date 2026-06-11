@@ -8,11 +8,13 @@ import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 import dev.jacob.screenshottoolbar.detect.DetectionService
+import dev.jacob.screenshottoolbar.popup.PopupPresenter
 
 class ToolbarAccessibilityService : AccessibilityService() {
 
@@ -53,9 +55,9 @@ class ToolbarAccessibilityService : AccessibilityService() {
          * original screenshot). Starts a session on first call. [onResult] gets
          * the running frame count and the stitched Uri once more frames exist.
          */
-        fun captureMore(seedUri: Uri, onResult: (frameCount: Int, stitchedUri: Uri?) -> Unit): Boolean {
+        fun captureMore(seedUri: Uri?, onResult: (frameCount: Int, stitchedUri: Uri?) -> Unit): Boolean {
             val svc = instance ?: return false
-            svc.captureMore(seedUri, onResult)
+            svc.captureMore(onResult)
             return true
         }
 
@@ -79,17 +81,64 @@ class ToolbarAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
+    // Debounce: SystemUI fires several window events per screenshot.
+    private var lastPreviewHandledAt = 0L
+
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         if (event.packageName != SYSTEMUI) return
-        if (!getSharedPreferences("settings", Context.MODE_PRIVATE)
-                .getBoolean("hide_system_chrome", false)
-        ) return
-        // Never hide the system chrome when our own popup isn't running —
-        // the user would be left with no screenshot UI at all.
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        // Only the bound (main-profile) service drives this. It sees the
+        // SystemUI screenshot preview for screenshots in EVERY profile, so it
+        // is our universal trigger — including Private Space, where no
+        // per-profile service can bind.
         if (!DetectionService.isRunning) return
-        // The preview/chips attach after the first window event; try a few times.
-        for (delay in longArrayOf(250, 800, 1600)) {
-            handler.postDelayed({ dismissSystemChrome() }, delay)
+
+        if (prefs.getBoolean("hide_system_chrome", false)) {
+            for (delay in longArrayOf(250, 800, 1600)) {
+                handler.postDelayed({ dismissSystemChrome() }, delay)
+            }
+        }
+        // Show our popup once the screenshot lands. Debounced across the burst
+        // of preview window events.
+        val now = System.currentTimeMillis()
+        if (now - lastPreviewHandledAt < 2500) return
+        lastPreviewHandledAt = now
+        resolveAndShow(attempt = 0)
+    }
+
+    /**
+     * A screenshot was just taken (in any profile). Look for its URI in this
+     * (main) profile's MediaStore, retrying because the row is written
+     * asynchronously (IS_PENDING) after the preview appears. If found, it's a
+     * main-profile screenshot → full popup. If still absent after retries,
+     * it's a Private Space screenshot (saved to that profile's storage,
+     * invisible here) → offer Capture more, which captures fresh frames and
+     * saves the stitched result to this profile.
+     */
+    private fun resolveAndShow(attempt: Int) {
+        val uri = recentScreenshotUri()
+        if (uri != null || attempt >= 3) {
+            PopupPresenter.showFromAccessibility(this, uri)
+        } else {
+            handler.postDelayed({ resolveAndShow(attempt + 1) }, 450)
+        }
+    }
+
+    private fun recentScreenshotUri(): Uri? {
+        val nowSec = System.currentTimeMillis() / 1000
+        return contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Images.Media._ID),
+            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND " +
+                "${MediaStore.Images.Media.DATE_ADDED} >= ? AND ${MediaStore.Images.Media.IS_PENDING} = 0",
+            arrayOf("%Screenshots%", (nowSec - 10).toString()),
+            "${MediaStore.Images.Media.DATE_ADDED} DESC",
+        )?.use { c ->
+            if (c.moveToFirst()) {
+                android.content.ContentUris.withAppendedId(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(0)
+                )
+            } else null
         }
     }
 
@@ -151,7 +200,7 @@ class ToolbarAccessibilityService : AccessibilityService() {
      * previous stitched file so we don't accumulate). The caller dismisses the
      * popup before calling, so no UI of ours pollutes the captured frames.
      */
-    private fun captureMore(seedUri: Uri, onResult: (Int, Uri?) -> Unit) {
+    private fun captureMore(onResult: (Int, Uri?) -> Unit) {
         val first = session == null
         if (first) session = ScrollCaptureSession(this)
         val s = session ?: return

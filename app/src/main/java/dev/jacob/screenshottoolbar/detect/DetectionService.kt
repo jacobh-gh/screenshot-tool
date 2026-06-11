@@ -15,6 +15,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import dev.jacob.screenshottoolbar.R
+import dev.jacob.screenshottoolbar.access.ToolbarAccessibilityService
 import dev.jacob.screenshottoolbar.popup.PopupPresenter
 
 class DetectionService : Service() {
@@ -117,6 +118,11 @@ class DetectionService : Service() {
     }
 
     private fun onScreenshot(uri: Uri) {
+        // When the accessibility service is bound it drives the popup for ALL
+        // screenshots (it sees every profile's screenshot via SystemUI), so
+        // skip here to avoid a duplicate popup. Without accessibility, this is
+        // the only popup path (main-profile screenshots, no capture more).
+        if (ToolbarAccessibilityService.isUsable(this)) return
         PopupPresenter.show(this, uri)
     }
 

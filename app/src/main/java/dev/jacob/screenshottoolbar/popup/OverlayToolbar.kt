@@ -25,7 +25,13 @@ import dev.jacob.screenshottoolbar.crop.CropActivity
  */
 class OverlayToolbar(private val context: Context) {
 
-    fun show(uri: Uri, captureCount: Int = 1) {
+    /**
+     * @param uri the screenshot to act on, or null when triggered by the
+     *   accessibility service for a Private Space screenshot whose file isn't
+     *   readable here — then only Capture more is offered (it captures fresh
+     *   frames and saves the stitched result to this profile).
+     */
+    fun show(uri: Uri?, captureCount: Int = 1) {
         val wm = context.getSystemService(WindowManager::class.java)
         val density = context.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
@@ -49,14 +55,15 @@ class OverlayToolbar(private val context: Context) {
             }
         }
 
-        val thumb = ImageView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(12) }
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            runCatching {
-                setImageBitmap(context.contentResolver.loadThumbnail(uri, Size(256, 256), null))
-            }
+        if (uri != null) {
+            root.addView(ImageView(context).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(12) }
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                runCatching {
+                    setImageBitmap(context.contentResolver.loadThumbnail(uri, Size(256, 256), null))
+                }
+            })
         }
-        root.addView(thumb)
 
         if (captureCount > 1) {
             root.addView(TextView(context).apply {
@@ -80,18 +87,20 @@ class OverlayToolbar(private val context: Context) {
             })
         }
 
-        addButton(android.R.drawable.ic_menu_crop, "Crop") {
-            context.startActivity(Intent(context, CropActivity::class.java).apply {
-                data = uri
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
+        // Crop / Share / Delete act on the original screenshot — only when we
+        // have a readable URI (i.e. a main-profile screenshot).
+        if (uri != null) {
+            addButton(android.R.drawable.ic_menu_crop, "Crop") {
+                context.startActivity(Intent(context, CropActivity::class.java).apply {
+                    data = uri
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            }
         }
-        // "Capture more" only when the accessibility service is connected.
-        // Each tap dismisses this toolbar, scrolls + captures one more frame
-        // (so our UI isn't in the shot), then re-shows the toolbar on the
-        // taller stitched image with an updated count.
-        // Only offer "Capture more" where the service can actually run — not in
-        // the Private Space, where it's enabled but never binds.
+        // Capture more: scrolls + captures one more frame (with our toolbar
+        // dismissed so it isn't in the shot), stitches, saves to this profile,
+        // and re-shows the toolbar on the taller image. Works for the
+        // foreground app in ANY profile via the bound main-profile service.
         if (ToolbarAccessibilityService.isUsable(context)) {
             addButton(android.R.drawable.ic_menu_add, "Capture more") {
                 handler.removeCallbacksAndMessages(null) // cancel auto-dismiss
@@ -109,23 +118,25 @@ class OverlayToolbar(private val context: Context) {
                 }
             }
         }
-        addButton(android.R.drawable.ic_menu_share, "Share") {
-            context.startActivity(
-                Intent.createChooser(
-                    Intent(Intent.ACTION_SEND).apply {
-                        type = "image/png"
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    },
-                    null,
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }
-        addButton(android.R.drawable.ic_menu_delete, "Delete") {
-            context.startActivity(Intent(context, DeleteActivity::class.java).apply {
-                data = uri
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
+        if (uri != null) {
+            addButton(android.R.drawable.ic_menu_share, "Share") {
+                context.startActivity(
+                    Intent.createChooser(
+                        Intent(Intent.ACTION_SEND).apply {
+                            type = "image/png"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        },
+                        null,
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+            addButton(android.R.drawable.ic_menu_delete, "Delete") {
+                context.startActivity(Intent(context, DeleteActivity::class.java).apply {
+                    data = uri
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            }
         }
         addButton(android.R.drawable.ic_menu_close_clear_cancel, "Dismiss") { }
 
@@ -143,7 +154,7 @@ class OverlayToolbar(private val context: Context) {
 
         runCatching { wm.addView(root, params) }.onFailure {
             Log.w("OverlayToolbar", "addView failed, falling back to notification", it)
-            NotificationPopup.show(context, uri)
+            if (uri != null) NotificationPopup.show(context, uri)
             return
         }
         handler.postDelayed({ dismiss() }, 6_000)
