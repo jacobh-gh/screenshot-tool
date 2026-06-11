@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import dev.jacob.screenshottoolbar.access.ToolbarAccessibilityService
 import dev.jacob.screenshottoolbar.detect.DetectionService
 import dev.jacob.screenshottoolbar.popup.PopupPresenter
 
@@ -123,6 +124,27 @@ fun MainScreen() {
                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                     Uri.parse("package:${context.packageName}"),
                 )
+            )
+        }
+
+        val accessibilityOn = remember(refresh) { ToolbarAccessibilityService.isEnabled }
+        var hideChrome by remember { mutableStateOf(prefs.getBoolean("hide_system_chrome", false)) }
+        StatusRow("Accessibility (for capture more)", accessibilityOn) {
+            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (accessibilityOn) "Hide system screenshot UI"
+                else "Hide system screenshot UI (needs accessibility)",
+                Modifier.weight(1f),
+            )
+            Switch(
+                checked = hideChrome && accessibilityOn,
+                enabled = accessibilityOn,
+                onCheckedChange = { on ->
+                    hideChrome = on
+                    prefs.edit().putBoolean("hide_system_chrome", on).apply()
+                },
             )
         }
 
