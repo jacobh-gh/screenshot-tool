@@ -10,6 +10,7 @@ import android.os.Looper
 import android.util.Log
 import android.util.Size
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -56,6 +57,22 @@ class OverlayToolbar(private val context: Context) {
                 removed = true
                 runCatching { wm.removeView(root) }
             }
+        }
+
+        // Remove the overlay and run [block] only AFTER the window is truly
+        // detached (plus a couple of frames for the compositor) — otherwise a
+        // capture fired right after removeView() still bakes the toolbar into
+        // the screenshot. Event-driven, so it's both reliable and fast.
+        fun dismissThenRun(block: () -> Unit) {
+            handler.removeCallbacksAndMessages(null) // cancel auto-dismiss
+            root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {}
+                override fun onViewDetachedFromWindow(v: View) {
+                    root.removeOnAttachStateChangeListener(this)
+                    handler.postDelayed(block, 80)
+                }
+            })
+            dismiss()
         }
 
         if (uri != null) {
@@ -106,20 +123,37 @@ class OverlayToolbar(private val context: Context) {
             })
         }
 
-        if (canActOnImage) {
-            addButton(android.R.drawable.ic_menu_crop, "Crop") { targetUri()?.let(::openCrop) }
-        } else if (a11yUsable) {
-            // No readable original (Private Space screenshot) and no capture
-            // session yet: capture just the current screen once into this
-            // profile so it can be cropped — covers "I don't need to scroll".
-            addButton(android.R.drawable.ic_menu_crop, "Crop") {
-                handler.removeCallbacksAndMessages(null)
+        fun shareImage(shareUri: Uri) {
+            context.startActivity(
+                Intent.createChooser(
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = "image/png"
+                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    },
+                    null,
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+
+        // For a Private Space screenshot (no readable original) with no capture
+        // session yet, Crop/Share act on a single fresh frame of the current
+        // screen — captured into this profile so it can be acted on. Covers
+        // "I don't need to scroll".
+        fun captureSingleThen(use: (Uri) -> Unit) {
+            dismissThenRun {
                 ToolbarAccessibilityService.captureSingle {
                     ToolbarAccessibilityService.finalizeStitch()?.let { stitched ->
-                        handler.post { openCrop(stitched) }
+                        handler.post { use(stitched) }
                     }
                 }
             }
+        }
+
+        if (canActOnImage) {
+            addButton(android.R.drawable.ic_menu_crop, "Crop") { targetUri()?.let(::openCrop) }
+        } else if (a11yUsable) {
+            addButton(android.R.drawable.ic_menu_crop, "Crop") { captureSingleThen(::openCrop) }
         }
         // Capture more: scrolls + captures one more frame (toolbar dismissed so
         // it isn't in the shot), then re-shows immediately with the new count.
@@ -127,36 +161,30 @@ class OverlayToolbar(private val context: Context) {
         // main-profile service. Stitching is deferred to Crop/Share.
         if (ToolbarAccessibilityService.isUsable(context)) {
             addButton(android.R.drawable.ic_menu_add, "Capture more") {
-                handler.removeCallbacksAndMessages(null) // cancel auto-dismiss
-                val started = ToolbarAccessibilityService.captureMore { count ->
-                    OverlayToolbar(context).show(
-                        uri = null, captureCount = count, captureSessionActive = true,
-                    )
-                }
-                if (!started) {
-                    android.widget.Toast.makeText(
-                        context,
-                        "Capture more needs the accessibility service active",
-                        android.widget.Toast.LENGTH_SHORT,
-                    ).show()
+                dismissThenRun {
+                    val started = ToolbarAccessibilityService.captureMore { count ->
+                        OverlayToolbar(context).show(
+                            uri = null, captureCount = count, captureSessionActive = true,
+                        )
+                    }
+                    if (!started) {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Capture more needs the accessibility service active",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                    }
                 }
             }
         }
         if (canActOnImage) {
-            addButton(android.R.drawable.ic_menu_share, "Share") {
-                targetUri()?.let {
-                    context.startActivity(
-                        Intent.createChooser(
-                            Intent(Intent.ACTION_SEND).apply {
-                                type = "image/png"
-                                putExtra(Intent.EXTRA_STREAM, it)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            },
-                            null,
-                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }
-            }
+            addButton(android.R.drawable.ic_menu_share, "Share") { targetUri()?.let(::shareImage) }
+        } else if (a11yUsable) {
+            // Private Space, no capture session yet: share a single fresh frame
+            // (no reason to hide Share when Crop is already offered this way).
+            addButton(android.R.drawable.ic_menu_share, "Share") { captureSingleThen(::shareImage) }
+        }
+        if (canActOnImage) {
             // Delete only the original (a capture-more result is a new file the
             // user just made — Dismiss is enough there).
             if (uri != null && !captureSessionActive) {

@@ -34,13 +34,31 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
 
     companion object {
         private const val TAG = "ScrollCapture"
-        private const val SCROLL_FRACTION = 0.55f   // partial scroll → ~45% overlap
-        private const val SETTLE_MS = 550L          // wait for scroll to render
-        private const val OVERLAY_CLEAR_MS = 250L   // let our just-dismissed overlay disappear
-        private const val ROW_TOLERANCE = 6
-        private const val TOP_MARGIN_FRAC = 0.10f    // ignore likely status/sticky-header band
-        private const val BOTTOM_MARGIN_FRAC = 0.08f // ignore likely nav/bottom-bar band
-        private const val MIN_MATCH_ROWS = 80
+        // Smaller partial scroll → larger overlap (~55%) between frames, giving
+        // the row matcher more rows to lock onto so the seam lands precisely.
+        // Costs one extra tap for the same coverage; reliability wins here.
+        private const val SCROLL_FRACTION = 0.45f
+        private const val SETTLE_MS = 650L          // wait for scroll + fling to settle
+        // Per-row luminance differs by more than a hair between frames because
+        // of sub-pixel text rendering when content shifts, so the tolerance has
+        // to be generous; the band match still needs MIN_MATCH_ROWS aligned rows
+        // to accept an offset, which keeps false positives out.
+        private const val ROW_TOLERANCE = 16
+        private const val MIN_MATCH_ROWS = 60
+        // The OS gesture pill / nav bar at the very bottom isn't reliably caught
+        // by static-row detection (content scrolling behind it changes those
+        // pixels), so force it stripped from every frame but the last. Kept tiny
+        // (≈2.5% of height) and far below the per-step scroll distance, so it is
+        // always re-revealed by the next frame — never drops real content.
+        private const val GESTURE_BAR_FRAC = 0.025f
+        private const val SYSTEMUI = "com.android.systemui"
+        private const val PREVIEW_ID = "$SYSTEMUI:id/screenshot_preview"
+        private const val STATIC_ID = "$SYSTEMUI:id/screenshot_static"
+        // How long to wait for the system screenshot chrome to slide away before
+        // grabbing frame 0, polled in small steps so we proceed the instant it's
+        // gone rather than always paying a fixed delay.
+        private const val CHROME_POLL_MS = 80L
+        private const val CHROME_MAX_WAIT_MS = 1200L
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -50,12 +68,40 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
     private var lastSavedUri: Uri? = null
 
     /**
-     * Capture the current screen as the first frame (no scroll). Delayed so the
-     * caller's just-dismissed overlay (removeView is async) is gone first and
-     * doesn't get baked into the frame.
+     * Capture the current screen as the first frame (no scroll). The caller
+     * (OverlayToolbar.dismissThenRun) guarantees our overlay is already
+     * detached before invoking this. We additionally wait until the system
+     * screenshot chrome has finished sliding away, so its half-dismissed
+     * controls aren't baked into frame 0.
      */
     fun captureFirst(onResult: (frameCount: Int) -> Unit) {
-        handler.postDelayed({ capture { onResult(bitmaps.size) } }, OVERLAY_CLEAR_MS)
+        capture { onResult(bitmaps.size) }
+    }
+
+    /**
+     * True while anything that must NOT be in a captured frame is on screen:
+     * SystemUI's screenshot preview/static chrome, OR any window belonging to
+     * us (our floating toolbar). Checking our own window directly — rather than
+     * trusting a fixed post-dismiss delay — guarantees the toolbar is never
+     * baked into a frame no matter how the show/dismiss timing races.
+     */
+    private fun obstructionPresent(): Boolean = service.windows.any { w ->
+        val root = w.root ?: return@any false
+        when (root.packageName) {
+            service.packageName -> true // our own overlay toolbar
+            SYSTEMUI -> root.findAccessibilityNodeInfosByViewId(PREVIEW_ID).isNotEmpty() ||
+                root.findAccessibilityNodeInfosByViewId(STATIC_ID).isNotEmpty()
+            else -> false
+        }
+    }
+
+    /** Run [action] once nothing of ours/SystemUI's chrome is on screen, or at [deadline]. */
+    private fun whenChromeGone(deadline: Long, action: () -> Unit) {
+        if (!obstructionPresent() || System.currentTimeMillis() >= deadline) {
+            action()
+        } else {
+            handler.postDelayed({ whenChromeGone(deadline, action) }, CHROME_POLL_MS)
+        }
     }
 
     /** Scroll one partial step, then capture another frame. */
@@ -66,15 +112,32 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
         }
         handler.postDelayed({
             capture {
+                // "Advanced" = the screen actually changed. Use exact frame
+                // equality, not the band-match offset: the offset heuristic can
+                // fail to LOCATE the scroll distance even when content clearly
+                // moved, and falsely reporting "reached the end" would stop a
+                // legitimate long capture. Identical signatures = nothing moved.
                 val advanced = if (frames.size >= 2) {
-                    offsetBetween(frames[frames.size - 2], frames.last()) != null
+                    !frames[frames.size - 2].rows.contentEquals(frames.last().rows)
                 } else true
                 onResult(bitmaps.size, advanced)
             }
         }, SETTLE_MS)
     }
 
+    /**
+     * Capture one frame, but only once nothing of ours (the toolbar) or the
+     * system screenshot chrome is on screen — polled up to [CHROME_MAX_WAIT_MS].
+     * This is the single chokepoint that keeps our own UI out of every frame,
+     * regardless of how the dismiss/re-show timing races around it.
+     */
     private fun capture(done: () -> Unit) {
+        whenChromeGone(deadline = System.currentTimeMillis() + CHROME_MAX_WAIT_MS) {
+            captureNow(done)
+        }
+    }
+
+    private fun captureNow(done: () -> Unit) {
         service.takeScreenshot(
             Display.DEFAULT_DISPLAY,
             captureExec,
@@ -99,41 +162,43 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
         )
     }
 
-    private fun offsetBetween(prev: Frame, next: Frame): Int? = Stitcher.findScrollOffset(
-        prev, next,
-        topMargin = (prev.height * TOP_MARGIN_FRAC).toInt(),
-        bottomMargin = (prev.height * BOTTOM_MARGIN_FRAC).toInt(),
-        minMatch = MIN_MATCH_ROWS,
-        tolerance = ROW_TOLERANCE,
-    )
-
     private fun scrollForward(): Boolean {
+        // Pick the LARGEST scrollable region in the foreground app, not the
+        // first one found: nested-scroll layouts (a comment thread inside a
+        // CoordinatorLayout) often expose a small scrollable container whose
+        // own swipe is consumed by a collapsing header and doesn't move the
+        // list. The biggest scrollable is the actual content list.
         val node = service.windows
             .asSequence()
             .mapNotNull { it.root }
             .filter { it.packageName != service.packageName && it.packageName != "com.android.systemui" }
-            .mapNotNull { findScrollable(it) }
-            .firstOrNull()
+            .flatMap { collectScrollables(it).asSequence() }
+            .maxByOrNull { n -> Rect().also { n.getBoundsInScreen(it) }.let { it.width() * it.height() } }
         val bounds = node?.let { Rect().also { r -> it.getBoundsInScreen(r) } }
         if (bounds == null || bounds.isEmpty) return false
         val x = bounds.exactCenterX()
-        val from = bounds.bottom - bounds.height() * 0.15f
+        // Start near the bottom, end near the top → a long, slow drag the system
+        // reads as a deliberate scroll on every tap (a too-short/too-fast stroke
+        // sometimes registered only on the first tap).
+        val from = bounds.bottom - bounds.height() * 0.08f
         val to = (from - bounds.height() * SCROLL_FRACTION).coerceAtLeast(bounds.top + 1f)
         val path = Path().apply { moveTo(x, from); lineTo(x, to) }
         return service.dispatchGesture(
             GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, 300))
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 450))
                 .build(),
             null, null,
         )
     }
 
-    private fun findScrollable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (node.isScrollable) return node
-        for (i in 0 until node.childCount) {
-            node.getChild(i)?.let { findScrollable(it)?.let { f -> return f } }
+    private fun collectScrollables(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
+        val found = mutableListOf<AccessibilityNodeInfo>()
+        fun walk(n: AccessibilityNodeInfo) {
+            if (n.isScrollable) found += n
+            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
         }
-        return null
+        walk(node)
+        return found
     }
 
     /** Free captured frames when the session ends (a new screenshot starts a
@@ -165,18 +230,43 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
     private fun stitchPlanForCaptured(): List<CopyRange> {
         // Single frame: passthrough.
         if (bitmaps.size == 1) return listOf(CopyRange(0, 0, bitmaps[0].height))
-        // Strip sticky chrome so it appears once: the static top band only on
-        // the first frame, the static bottom band only on the last.
-        val (topChrome, bottomChrome) = Stitcher.staticChrome(frames)
+        // Delegate to the pure, unit-tested planner (band match + static-chrome
+        // handling + end-of-content stop) rather than duplicating that logic.
+        val gestureBar = (frames[0].height * GESTURE_BAR_FRAC).toInt()
+        val plan = Stitcher.stitchPlan(
+            frames,
+            minOverlap = MIN_MATCH_ROWS,
+            tolerance = ROW_TOLERANCE,
+            minBottomChrome = gestureBar,
+        )
+        // Stitcher.stitchPlan stops at the first non-advancing frame. If the
+        // band match couldn't find an overlap for a frame that we KNOW came
+        // from a real scroll (the scroll gesture moved content), we'd otherwise
+        // silently drop everything past it and the result collapses to frame 0.
+        // Guard against that: if the plan only contains the first frame yet we
+        // captured several, fall back to concatenating each frame's lower
+        // portion so the user still gets a longer image instead of nothing.
+        if (plan.size == 1 && bitmaps.size > 1) {
+            Log.w(TAG, "overlap match failed for all ${bitmaps.size} frames; using fallback concat")
+            return fallbackConcatPlan()
+        }
+        return plan
+    }
+
+    /**
+     * When luminance matching can't find overlaps (e.g. heavy anti-aliasing or
+     * an unusual layout), still produce a growing image: keep the first frame
+     * whole and append the bottom [SCROLL_FRACTION] of each later frame (the
+     * region most likely to be newly revealed by a partial scroll). Imperfect
+     * but far better than discarding the capture.
+     */
+    private fun fallbackConcatPlan(): List<CopyRange> {
         val h = frames[0].height
-        val plan = mutableListOf(CopyRange(0, 0, h - bottomChrome))
+        val newRows = (h * SCROLL_FRACTION).toInt()
+        val plan = mutableListOf(CopyRange(0, 0, h))
         for (i in 1 until frames.size) {
-            val offset = offsetBetween(frames[i - 1], frames[i]) ?: continue
-            // New rows revealed below the overlap; never re-emit the static top.
-            val newTop = (frames[i].height - offset).coerceAtLeast(topChrome)
-            // Keep the bottom chrome only on the final frame.
-            val bottom = if (i == frames.size - 1) frames[i].height else frames[i].height - bottomChrome
-            if (newTop < bottom) plan += CopyRange(i, newTop, bottom)
+            val top = (frames[i].height - newRows).coerceAtLeast(0)
+            if (top < frames[i].height) plan += CopyRange(i, top, frames[i].height)
         }
         return plan
     }
@@ -217,7 +307,7 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
 
 /** Reduce a bitmap to one luminance value per row (sampled across the width). */
 private fun Bitmap.toFrame(): Frame {
-    val step = (width / 16).coerceAtLeast(1)
+    val step = (width / 64).coerceAtLeast(1)
     val rows = IntArray(height)
     for (y in 0 until height) {
         var sum = 0L

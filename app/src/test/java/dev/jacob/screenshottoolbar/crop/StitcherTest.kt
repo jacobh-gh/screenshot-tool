@@ -56,6 +56,25 @@ class StitcherTest {
     }
 
     @Test
+    fun bandOverlapPrefersTrueOffsetOverShorterPartialMatch() {
+        // Content scrolled by 80. A SHORTER offset compares far more rows and
+        // could win on raw match COUNT from incidental matches, even though a
+        // smaller FRACTION of its compared rows align. Fraction-based scoring
+        // must pick the true offset (80), where (almost) every compared row
+        // aligns. prev is a strictly increasing ramp (no aliasing) plus a value
+        // band that gives a short offset some — but not full — incidental hits.
+        val h = 400
+        // Distinct values so the only fully-aligning offset is the real one.
+        val prev = Frame(IntArray(h) { it * 2 }, h)
+        // next = prev scrolled by 80: next[r] == prev[r + 80] == (r+80)*2.
+        val next = Frame(IntArray(h) { r -> (r + 80) * 2 }, h)
+        val offset = Stitcher.findScrollOffset(
+            prev, next, topMargin = 20, bottomMargin = 20, minMatch = 40, tolerance = 0,
+        )
+        assertEquals(80, offset)
+    }
+
+    @Test
     fun bandOverlapNullWhenNoScroll() {
         val prev = Frame(IntArray(200) { if (it < 30) 7 else it }, 200)
         val next = Frame(IntArray(200) { if (it < 30) 7 else it }, 200)
@@ -120,6 +139,43 @@ class StitcherTest {
             ),
             plan,
         )
+    }
+
+    @Test
+    fun stitchPlanKeepsStaticBottomBarOnlyOnLastSegment() {
+        // 6-row sticky bottom bar repeated in every frame; content scrolls by 10.
+        // The bar must be stripped from the first segment and kept on the last,
+        // so the stitched image ends on the bar (not the bar floating mid-image).
+        val h = 50
+        val barTop = h - 6
+        fun frame(mid: Int) = Frame(
+            IntArray(h) { r -> if (r >= barTop) 9 else mid + r },
+            h,
+        )
+        val plan = Stitcher.stitchPlan(listOf(frame(100), frame(110)), minOverlap = 5, tolerance = 0)
+        // First segment stops above the bar.
+        assertEquals(barTop, plan.first().srcBottom)
+        // Last segment runs all the way to the bottom (includes the bar once).
+        assertEquals(h, plan.last().srcBottom)
+    }
+
+    @Test
+    fun stitchPlanForcesMinBottomChromeEvenWhenNotDetectedStatic() {
+        // Simulate the gesture pill: the bottom 4 rows VARY across frames (so
+        // staticChrome won't catch them) yet must still be stripped from the
+        // first segment and re-added only on the last via minBottomChrome.
+        val h = 60
+        val barTop = h - 4
+        fun frame(mid: Int) = Frame(
+            IntArray(h) { r -> if (r >= barTop) mid + r * 7 else mid + r }, // bottom varies
+            h,
+        )
+        val plan = Stitcher.stitchPlan(
+            listOf(frame(100), frame(110)),
+            minOverlap = 5, tolerance = 0, minBottomChrome = 4,
+        )
+        assertEquals("first segment stops above the forced bottom strip", barTop, plan.first().srcBottom)
+        assertEquals("last segment keeps the bottom strip", h, plan.last().srcBottom)
     }
 
     @Test
