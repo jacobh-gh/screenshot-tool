@@ -55,11 +55,30 @@ class ToolbarAccessibilityService : AccessibilityService() {
          * original screenshot). Starts a session on first call. [onResult] gets
          * the running frame count and the stitched Uri once more frames exist.
          */
-        fun captureMore(seedUri: Uri?, onResult: (frameCount: Int, stitchedUri: Uri?) -> Unit): Boolean {
+        /** Capture one more frame; [onCaptured] fires right after capture with
+         *  the running frame count (stitching is deferred to [finalizeStitch]
+         *  so the toolbar can reappear immediately). */
+        fun captureMore(onCaptured: (frameCount: Int) -> Unit): Boolean {
             val svc = instance ?: return false
-            svc.captureMore(onResult)
+            svc.captureMore(onCaptured)
             return true
         }
+
+        /** Capture just the current screen (one frame, no scroll) into a fresh
+         *  session — used to crop/share a Private Space screenshot whose
+         *  original file isn't readable here. */
+        fun captureSingle(onCaptured: () -> Unit): Boolean {
+            val svc = instance ?: return false
+            svc.session?.recycle()
+            svc.session = ScrollCaptureSession(svc)
+            svc.session!!.captureFirst { onCaptured() }
+            return true
+        }
+
+        /** Stitch the current session's frames and save (replacing the prior
+         *  save). Called lazily when the user taps Crop/Share so the visible
+         *  capture loop isn't slowed by PNG encoding. */
+        fun finalizeStitch(): Uri? = instance?.session?.saveStitchedReplacing()
 
         fun hasActiveSession(): Boolean = instance?.session != null
     }
@@ -116,12 +135,21 @@ class ToolbarAccessibilityService : AccessibilityService() {
      * saves the stitched result to this profile.
      */
     private fun resolveAndShow(attempt: Int) {
+        // A new screenshot starts a fresh capture-more session — otherwise the
+        // next "Capture more" would append to the previous screenshot's frames
+        // (mangled stitch / runaway count).
+        if (attempt == 0) endSession()
         val uri = recentScreenshotUri()
         if (uri != null || attempt >= 3) {
             PopupPresenter.showFromAccessibility(this, uri)
         } else {
             handler.postDelayed({ resolveAndShow(attempt + 1) }, 450)
         }
+    }
+
+    private fun endSession() {
+        session?.recycle()
+        session = null
     }
 
     private fun recentScreenshotUri(): Uri? {
@@ -200,7 +228,7 @@ class ToolbarAccessibilityService : AccessibilityService() {
      * previous stitched file so we don't accumulate). The caller dismisses the
      * popup before calling, so no UI of ours pollutes the captured frames.
      */
-    private fun captureMore(onResult: (Int, Uri?) -> Unit) {
+    private fun captureMore(onCaptured: (Int) -> Unit) {
         val first = session == null
         if (first) session = ScrollCaptureSession(this)
         val s = session ?: return
@@ -209,7 +237,9 @@ class ToolbarAccessibilityService : AccessibilityService() {
                 if (!advanced && count >= 2) {
                     Toast.makeText(this, "Reached the end", Toast.LENGTH_SHORT).show()
                 }
-                onResult(count, s.saveStitchedReplacing())
+                // Report the count immediately (toolbar reappears now); stitch
+                // is deferred to finalizeStitch() when Crop/Share is tapped.
+                onCaptured(count)
             }
         }
         if (first) {

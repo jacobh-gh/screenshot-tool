@@ -136,6 +136,15 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
         return null
     }
 
+    /** Free captured frames when the session ends (a new screenshot starts a
+     *  fresh one). Does NOT delete the saved stitched file — that's a finished
+     *  result the user keeps. */
+    fun recycle() {
+        bitmaps.forEach { it.recycle() }
+        bitmaps.clear()
+        frames.clear()
+    }
+
     /**
      * Stitch all captured frames and save to Pictures/Screenshots, deleting
      * the file saved by the previous call so the session leaves exactly one

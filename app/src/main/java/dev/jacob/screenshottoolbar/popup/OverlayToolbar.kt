@@ -26,12 +26,15 @@ import dev.jacob.screenshottoolbar.crop.CropActivity
 class OverlayToolbar(private val context: Context) {
 
     /**
-     * @param uri the screenshot to act on, or null when triggered by the
-     *   accessibility service for a Private Space screenshot whose file isn't
-     *   readable here — then only Capture more is offered (it captures fresh
-     *   frames and saves the stitched result to this profile).
+     * @param uri the screenshot to act on directly, or null when triggered by
+     *   the accessibility service for a Private Space screenshot whose file
+     *   isn't readable here.
+     * @param captureCount frames captured so far (badge shown when > 1).
+     * @param captureSessionActive when true, a capture-more session is in
+     *   progress: Crop/Share/Delete act on the freshly-stitched result, which
+     *   is finalized lazily on tap (keeps the capture loop snappy).
      */
-    fun show(uri: Uri?, captureCount: Int = 1) {
+    fun show(uri: Uri?, captureCount: Int = 1, captureSessionActive: Boolean = false) {
         val wm = context.getSystemService(WindowManager::class.java)
         val density = context.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
@@ -87,27 +90,48 @@ class OverlayToolbar(private val context: Context) {
             })
         }
 
-        // Crop / Share / Delete act on the original screenshot — only when we
-        // have a readable URI (i.e. a main-profile screenshot).
-        if (uri != null) {
+        // The URI to crop/share/delete: the direct screenshot, or — during a
+        // capture-more session — the freshly stitched result, finalized lazily
+        // on tap so the capture loop stays snappy.
+        fun targetUri(): Uri? =
+            if (captureSessionActive) ToolbarAccessibilityService.finalizeStitch() else uri
+
+        val canActOnImage = uri != null || captureSessionActive
+        val a11yUsable = ToolbarAccessibilityService.isUsable(context)
+
+        fun openCrop(cropUri: Uri) {
+            context.startActivity(Intent(context, CropActivity::class.java).apply {
+                data = cropUri
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        }
+
+        if (canActOnImage) {
+            addButton(android.R.drawable.ic_menu_crop, "Crop") { targetUri()?.let(::openCrop) }
+        } else if (a11yUsable) {
+            // No readable original (Private Space screenshot) and no capture
+            // session yet: capture just the current screen once into this
+            // profile so it can be cropped — covers "I don't need to scroll".
             addButton(android.R.drawable.ic_menu_crop, "Crop") {
-                context.startActivity(Intent(context, CropActivity::class.java).apply {
-                    data = uri
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
+                handler.removeCallbacksAndMessages(null)
+                ToolbarAccessibilityService.captureSingle {
+                    ToolbarAccessibilityService.finalizeStitch()?.let { stitched ->
+                        handler.post { openCrop(stitched) }
+                    }
+                }
             }
         }
-        // Capture more: scrolls + captures one more frame (with our toolbar
-        // dismissed so it isn't in the shot), stitches, saves to this profile,
-        // and re-shows the toolbar on the taller image. Works for the
-        // foreground app in ANY profile via the bound main-profile service.
+        // Capture more: scrolls + captures one more frame (toolbar dismissed so
+        // it isn't in the shot), then re-shows immediately with the new count.
+        // Works for the foreground app in ANY profile via the bound
+        // main-profile service. Stitching is deferred to Crop/Share.
         if (ToolbarAccessibilityService.isUsable(context)) {
             addButton(android.R.drawable.ic_menu_add, "Capture more") {
                 handler.removeCallbacksAndMessages(null) // cancel auto-dismiss
-                val started = ToolbarAccessibilityService.captureMore(uri) { count, stitchedUri ->
-                    handler.post {
-                        OverlayToolbar(context).show(stitchedUri ?: uri, count)
-                    }
+                val started = ToolbarAccessibilityService.captureMore { count ->
+                    OverlayToolbar(context).show(
+                        uri = null, captureCount = count, captureSessionActive = true,
+                    )
                 }
                 if (!started) {
                     android.widget.Toast.makeText(
@@ -118,24 +142,30 @@ class OverlayToolbar(private val context: Context) {
                 }
             }
         }
-        if (uri != null) {
+        if (canActOnImage) {
             addButton(android.R.drawable.ic_menu_share, "Share") {
-                context.startActivity(
-                    Intent.createChooser(
-                        Intent(Intent.ACTION_SEND).apply {
-                            type = "image/png"
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        },
-                        null,
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
+                targetUri()?.let {
+                    context.startActivity(
+                        Intent.createChooser(
+                            Intent(Intent.ACTION_SEND).apply {
+                                type = "image/png"
+                                putExtra(Intent.EXTRA_STREAM, it)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            },
+                            null,
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
             }
-            addButton(android.R.drawable.ic_menu_delete, "Delete") {
-                context.startActivity(Intent(context, DeleteActivity::class.java).apply {
-                    data = uri
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
+            // Delete only the original (a capture-more result is a new file the
+            // user just made — Dismiss is enough there).
+            if (uri != null && !captureSessionActive) {
+                addButton(android.R.drawable.ic_menu_delete, "Delete") {
+                    context.startActivity(Intent(context, DeleteActivity::class.java).apply {
+                        data = uri
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                }
             }
         }
         addButton(android.R.drawable.ic_menu_close_clear_cancel, "Dismiss") { }

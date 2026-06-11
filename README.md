@@ -1,46 +1,51 @@
 # Screenshot Toolbar
 
-**Profile target: Main profile AND Private Space (dual install)** — no Google
-Play dependency. Sideloaded debug build via ADB. No root required.
+**Profile target: Main profile ONLY — do NOT install in Private Space.** No
+Google Play dependency. Sideloaded debug build via ADB. No root required.
 
 Recreates the Samsung One UI "screenshot taken" flow on GrapheneOS: the moment
 a screenshot is taken, a floating toolbar pops up with the thumbnail and
-instant **Crop / Share / Delete** actions. Crop opens a minimal editor scoped
-to that one screenshot — no gallery digging. Phase 2 (not built yet) will add
-"capture more" scroll capture; see `research/`.
+instant **Crop / Share / Delete / Capture more** actions. Crop opens a minimal
+editor scoped to that screenshot — no gallery digging. "Capture more" extends
+the screenshot down a scrollable view by stitching frames.
 
 ## How it works
 
-A foreground service watches `MediaStore.Images` for new files in
-`Screenshots/`. On detection it shows a floating toolbar
-(`SYSTEM_ALERT_WINDOW`) or, if the overlay permission isn't granted, a
-heads-up notification with the same actions.
+Two cooperating pieces, both in the main profile:
 
-**Private Space:** screenshots of Private Space apps are saved by the OS into
-the *Private Space profile's own* storage (verified on-device — see
-`research/grapheneos-overlay-notes.md`), which main-profile apps cannot read.
-The app is therefore installed in **both profiles**; each instance watches
-only its own profile's MediaStore and nothing crosses the boundary in either
-direction.
+- A foreground **detection service** watches `MediaStore.Images` for new
+  `Screenshots/` files and shows the floating toolbar
+  (`SYSTEM_ALERT_WINDOW`; falls back to a heads-up notification).
+- An **accessibility service** (optional, for capture more + hiding the system
+  screenshot chrome). When it's enabled it becomes the popup trigger for *all*
+  screenshots — including Private Space ones — because it sees the SystemUI
+  screenshot preview regardless of profile.
 
-Cropped copies are saved to `Pictures/Cropped/` (deliberately not
-`Pictures/Screenshots/`, which would re-trigger the popup).
+**Private Space:** accessibility services only bind for the foreground/primary
+user, never for a profile (confirmed via `dumpsys accessibility` — see
+`research/grapheneos-overlay-notes.md`). So the app is **main-profile only**;
+there is no point installing it in Private Space and it must not be. The
+main-profile accessibility service can still see/scroll/capture a foreground
+Private Space app, so **Capture more works for Private Space apps** — the
+stitched result is saved to the *main* profile's `Pictures/Screenshots`
+(accessibility runs there). The original Private Space screenshot itself stays
+in Private Space storage and isn't readable by us, so for those the toolbar
+offers Capture more / a single-frame Crop rather than acting on the original.
+
+Cropped copies are saved to `Pictures/Cropped/`; stitched long screenshots to
+`Pictures/Screenshots/`.
 
 ## Build & install
 
 ```bash
 source ../../scripts/android-env.sh   # adb + sdkmanager on PATH
 ./gradlew :app:assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-
-# Private Space copy (sideloaded apps don't appear in the Settings
-# "Install available apps" list; Private Space must be unlocked):
-adb shell pm install-existing --user 10 dev.jacob.screenshottoolbar
+adb install -r app/build/outputs/apk/debug/app-debug.apk   # main profile only
 ```
 
-`adb install -r` upgrades both profiles' copies once the Private Space copy
-exists. Find the Private Space user id with `adb shell pm list users` if it
-isn't 10.
+Do **not** run `pm install-existing --user <private-space>` — the app is
+main-profile only (see Private Space note above). If it ever shows up in
+Private Space, uninstall it there: `adb uninstall --user <id> dev.jacob.screenshottoolbar`.
 
 Toolchain: system JDK 25, Android SDK cmdline-tools under `~/Android/Sdk`
 (`platforms;android-36` + `android-37`, `build-tools;36.1.0`,
