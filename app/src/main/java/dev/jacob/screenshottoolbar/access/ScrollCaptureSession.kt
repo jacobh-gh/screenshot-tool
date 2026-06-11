@@ -36,6 +36,7 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
         private const val TAG = "ScrollCapture"
         private const val SCROLL_FRACTION = 0.55f   // partial scroll → ~45% overlap
         private const val SETTLE_MS = 550L          // wait for scroll to render
+        private const val OVERLAY_CLEAR_MS = 250L   // let our just-dismissed overlay disappear
         private const val ROW_TOLERANCE = 6
         private const val TOP_MARGIN_FRAC = 0.10f    // ignore likely status/sticky-header band
         private const val BOTTOM_MARGIN_FRAC = 0.08f // ignore likely nav/bottom-bar band
@@ -48,9 +49,13 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
     private val frames = mutableListOf<Frame>()
     private var lastSavedUri: Uri? = null
 
-    /** Capture the current screen as the first frame (no scroll). */
+    /**
+     * Capture the current screen as the first frame (no scroll). Delayed so the
+     * caller's just-dismissed overlay (removeView is async) is gone first and
+     * doesn't get baked into the frame.
+     */
     fun captureFirst(onResult: (frameCount: Int) -> Unit) {
-        capture { onResult(bitmaps.size) }
+        handler.postDelayed({ capture { onResult(bitmaps.size) } }, OVERLAY_CLEAR_MS)
     }
 
     /** Scroll one partial step, then capture another frame. */
@@ -149,14 +154,20 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
     }
 
     private fun stitchPlanForCaptured(): List<CopyRange> {
-        // Single frame: passthrough. Otherwise build the plan from measured
-        // scroll offsets (band-matched), excluding the overlap from later frames.
+        // Single frame: passthrough.
         if (bitmaps.size == 1) return listOf(CopyRange(0, 0, bitmaps[0].height))
-        val plan = mutableListOf(CopyRange(0, 0, frames[0].height))
+        // Strip sticky chrome so it appears once: the static top band only on
+        // the first frame, the static bottom band only on the last.
+        val (topChrome, bottomChrome) = Stitcher.staticChrome(frames)
+        val h = frames[0].height
+        val plan = mutableListOf(CopyRange(0, 0, h - bottomChrome))
         for (i in 1 until frames.size) {
             val offset = offsetBetween(frames[i - 1], frames[i]) ?: continue
-            val newTop = (frames[i].height - offset).coerceIn(0, frames[i].height)
-            if (newTop < frames[i].height) plan += CopyRange(i, newTop, frames[i].height)
+            // New rows revealed below the overlap; never re-emit the static top.
+            val newTop = (frames[i].height - offset).coerceAtLeast(topChrome)
+            // Keep the bottom chrome only on the final frame.
+            val bottom = if (i == frames.size - 1) frames[i].height else frames[i].height - bottomChrome
+            if (newTop < bottom) plan += CopyRange(i, newTop, bottom)
         }
         return plan
     }
