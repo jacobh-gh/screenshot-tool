@@ -178,6 +178,263 @@ class StitcherTest {
         assertEquals("last segment keeps the bottom strip", h, plan.last().srcBottom)
     }
 
+    // ---- Floating-overlay (per-cell) tests ----------------------------------
+
+    /** Frame built from a per-cell luminance function; rows = per-row average. */
+    private fun cellFrame(height: Int, cols: Int, cell: (r: Int, c: Int) -> Int): Frame {
+        val cells = IntArray(height * cols)
+        val rows = IntArray(height)
+        for (r in 0 until height) {
+            var sum = 0L
+            for (c in 0 until cols) {
+                val v = cell(r, c)
+                cells[r * cols + c] = v
+                sum += v
+            }
+            rows[r] = (sum / cols).toInt()
+        }
+        return Frame(rows, height, cells, cols)
+    }
+
+    @Test
+    fun staticRowFractionsIdentifiesOverlayRows() {
+        // 3 frames of moving content (value depends on frame) with a floating
+        // overlay: rows 80..89, cols 2..7 hold a constant 500 in every frame.
+        // Col 0 is a static gutter everywhere (dark margin).
+        fun frame(step: Int) = cellFrame(100, 10) { r, c ->
+            when {
+                c == 0 -> 3
+                r in 80..89 && c in 2..7 -> 500
+                else -> r * 7 + c + step
+            }
+        }
+        val frac = Stitcher.staticRowFractions(listOf(frame(0), frame(50), frame(100)), tolerance = 2)!!
+        assertTrue("overlay row should be mostly static, got ${frac[85]}", frac[85] >= 0.6f)
+        assertTrue("content row should be mostly dynamic, got ${frac[50]}", frac[50] <= 0.2f)
+    }
+
+    @Test
+    fun staticRowFractionsNullWithoutCells() {
+        assertNull(Stitcher.staticRowFractions(listOf(ramp(0, 50), ramp(10, 50)), tolerance = 2))
+    }
+
+    @Test
+    fun overlayBottomChromeCoversFloatingBarAndNearbyFab() {
+        // h=400: input bar rows 373..392 (8/10 cols static), FAB rows 348..357
+        // (5/10 cols static), content elsewhere; gaps below the bar (7 rows)
+        // and between FAB and bar (15 rows) must be bridged. Expected chrome:
+        // everything from the FAB's top row down → 400 - 348 = 52.
+        fun frame(step: Int) = cellFrame(400, 10) { r, c ->
+            when {
+                r in 373..392 && c in 1..8 -> 500
+                r in 348..357 && c in 3..7 -> 600
+                c == 0 -> 3
+                else -> r * 7 + c + step
+            }
+        }
+        val chrome = Stitcher.overlayBottomChrome(listOf(frame(0), frame(50), frame(100)), tolerance = 2)
+        assertEquals(52, chrome)
+    }
+
+    @Test
+    fun overlayBottomChromeCapsAtMaxFraction() {
+        // Everything static (degenerate) → chrome must stay capped so the
+        // matcher still has a content band to work with.
+        fun frame() = cellFrame(400, 10) { _, _ -> 42 }
+        val chrome = Stitcher.overlayBottomChrome(listOf(frame(), frame()), tolerance = 2)
+        assertTrue("chrome $chrome should be capped", chrome <= (400 * 0.35f).toInt())
+    }
+
+    @Test
+    fun stitchPlanStripsFloatingBottomOverlay() {
+        // The Gemini-style bug: a floating input bar (rows 170..189, cols 1..8
+        // static) hovers over scrolling content. Not full-width → row-average
+        // staticChrome can't see it; taller than any forced minimum. It must
+        // be stripped from the first segment and appear only once, at the very
+        // bottom of the stitched image.
+        fun frame(scroll: Int) = cellFrame(200, 10) { r, c ->
+            if (r in 170..189 && c in 1..8) 900 else (r + scroll) * 2 + c
+        }
+        val plan = Stitcher.stitchPlan(
+            listOf(frame(0), frame(40)),
+            minOverlap = 20, tolerance = 0,
+        )
+        assertEquals("first segment must stop above the floating bar", 170, plan.first().srcBottom)
+        assertEquals("bar kept once on the last segment", 200, plan.last().srcBottom)
+        assertEquals(2, plan.size)
+        // Seam continuity: frame1's contribution starts exactly where frame0's
+        // ended (content row 170 of frame0 = row 130 of frame1 after 40px scroll).
+        assertEquals(130, plan[1].srcTop)
+    }
+
+    @Test
+    fun findScrollOffsetSkipMaskPreventsOverlaySelfMatchWinning() {
+        // Dark-theme worst case: mostly blank rows (match at any offset), text
+        // every 10th row, and a large static overlay (rows 150..189, both
+        // frames, value 999). The overlay matching ITSELF at small offsets
+        // outscores the true offset 30 unless overlay rows are skipped.
+        val h = 200
+        fun text(r: Int) = r % 10 == 0
+        val prev = Frame(IntArray(h) { r ->
+            if (r in 150..189) 999 else if (text(r)) r * 3 else 0
+        }, h)
+        val next = Frame(IntArray(h) { r ->
+            if (r in 150..189) 999 else if (text(r + 30)) (r + 30) * 3 else 0
+        }, h)
+        val skip = BooleanArray(h) { it in 150..189 }
+        val masked = Stitcher.findScrollOffset(
+            prev, next, topMargin = 5, bottomMargin = 5, minMatch = 10, tolerance = 0,
+            skipRows = skip,
+        )
+        assertEquals(30, masked)
+    }
+
+    @Test
+    fun overlayRowMaskExcludesUniformBlankRows() {
+        // Dark theme: blank rows are identical across frames (blank = blank)
+        // but carry no overlay — flagging them starves/aliases the matcher.
+        // Only rows that are static AND non-uniform (a bright bar over dark
+        // margins) are true overlay rows.
+        fun frame(step: Int) = cellFrame(100, 10) { r, c ->
+            when {
+                r in 80..89 && c in 1..8 -> 500 // floating bar (static, contrasty)
+                r in 40..49 -> 5                // blank band (static, uniform)
+                else -> r * 7 + c + step        // scrolling content
+            }
+        }
+        val mask = Stitcher.overlayRowMask(listOf(frame(0), frame(60)), tolerance = 2)!!
+        assertTrue("bar row must be flagged", mask[85])
+        assertTrue("uniform blank row must NOT be flagged", !mask[45])
+        assertTrue("content row must not be flagged", !mask[20])
+    }
+
+    @Test
+    fun findScrollOffsetUsesCellsToBreakLinePitchAliasing() {
+        // Text lines repeat every 20 rows with the SAME row-average luminance
+        // (same ink per line) but different cell arrangements. Row averages
+        // alone cannot tell offset 20 from the true 40 — every line-aligned
+        // offset scores identically. The per-cell grid must break the tie.
+        val h = 200
+        val cols = 8
+        fun cellAt(r: Int, c: Int): Int {
+            if (r % 20 >= 10) return 0 // blank gap between lines
+            val line = r / 20
+            return (((line * 3 + c) % cols)) * 40 // permuted per line, same avg
+        }
+        val prev = cellFrame(h, cols) { r, c -> cellAt(r, c) }
+        val next = cellFrame(h, cols) { r, c -> cellAt(r + 40, c) }
+        val offset = Stitcher.findScrollOffset(
+            prev, next, topMargin = 5, bottomMargin = 5, minMatch = 10, tolerance = 4,
+        )
+        assertEquals(40, offset)
+    }
+
+    @Test
+    fun stitchPlanFallsBackToUnmaskedMatchWhenMaskStarvesTheMatcher() {
+        // Pathological: 9 of 10 columns static everywhere → every row flagged
+        // as overlay → masked matching has nothing to compare. The plan must
+        // retry unmasked (row averages still carry the scroll) instead of
+        // collapsing to a single frame.
+        fun frame(scroll: Int) = cellFrame(200, 10) { r, c ->
+            if (c == 0) (r + scroll) * 30 else 42
+        }
+        val plan = Stitcher.stitchPlan(
+            listOf(frame(0), frame(20)),
+            minOverlap = 20, tolerance = 0,
+        )
+        assertEquals(2, plan.size)
+    }
+
+    @Test
+    fun findScrollOffsetHonoursExpectedOffsetRange() {
+        // Periodic content (identical rows every 20): offsets 20/40/60 all
+        // score perfectly, so an unconstrained matcher settles on the first
+        // (20). When the scroll gesture tells us to expect ~40, the range
+        // must exclude the impostors.
+        val h = 200
+        val prev = Frame(IntArray(h) { (it % 20) * 9 }, h)
+        val next = Frame(IntArray(h) { (it % 20) * 9 }, h)
+        val unconstrained = Stitcher.findScrollOffset(
+            prev, next, topMargin = 5, bottomMargin = 5, minMatch = 10, tolerance = 0,
+        )
+        assertEquals(20, unconstrained)
+        val constrained = Stitcher.findScrollOffset(
+            prev, next, topMargin = 5, bottomMargin = 5, minMatch = 10, tolerance = 0,
+            offsetRange = 34..46,
+        )
+        assertEquals(40, constrained)
+    }
+
+    @Test
+    fun stitchPlanFallsBackToFullSearchWhenExpectedOffsetFindsNothing() {
+        // The gesture-derived expectation can be wrong (an app that ignores
+        // part of the drag). If nothing matches inside the expected window,
+        // the plan must fall back to the unconstrained search, not truncate.
+        val plan = Stitcher.stitchPlan(
+            listOf(ramp(0, 200), ramp(40, 200)),
+            minOverlap = 10, tolerance = 0,
+            expectedOffsets = listOf(120), // wrong: real scroll was 40
+        )
+        assertEquals(2, plan.size)
+        assertEquals(160, plan[1].srcTop)
+    }
+
+    @Test
+    fun stitchPlanTreatsNonPositiveExpectedOffsetAsUnconstrained() {
+        // Sentinel 0 = "the scroll hit the end of content, commanded travel is
+        // meaningless" — the matcher must run a full search, not a window
+        // around 0.
+        val plan = Stitcher.stitchPlan(
+            listOf(ramp(0, 200), ramp(40, 200)),
+            minOverlap = 10, tolerance = 0,
+            expectedOffsets = listOf(0),
+        )
+        assertEquals(2, plan.size)
+        assertEquals(160, plan[1].srcTop)
+    }
+
+    @Test
+    fun stitchPlanOverridesExpectedWindowWhenEvidenceIsDecisive() {
+        // End-of-content: the gesture commanded ~100px but the list hit the
+        // bottom and only moved 30. Scattered blank rows coincide at almost
+        // any offset (dark-theme reality), handing the expected window a
+        // plausible-but-garbage match that would duplicate a block. The
+        // unconstrained search aligns the inky rows nearly perfectly at the
+        // true offset — decisive pixel evidence must beat the expectation.
+        fun isText(x: Int) = (x * 37) % 100 < 33
+        fun cellsAt(x: Int, c: Int) = if (isText(x)) (if (c % 2 == 0) 10 else 210) + x * 3 else 0
+        val prev = cellFrame(200, 10) { r, c -> cellsAt(r, c) }
+        val next = cellFrame(200, 10) { r, c -> cellsAt(r + 30, c) }
+        val plan = Stitcher.stitchPlan(
+            listOf(prev, next),
+            minOverlap = 20, tolerance = 0,
+            expectedOffsets = listOf(100),
+        )
+        assertEquals(2, plan.size)
+        assertEquals(
+            "seam must sit at the true 30px offset, not inside the expected window",
+            30, plan[0].srcBottom - plan[1].srcTop,
+        )
+    }
+
+    @Test
+    fun stitchPlanSlidesSeamToBlankRow() {
+        // All rows are "inky" (high cell contrast) except one blank content
+        // row at global position 195 (frame0 row 195 = frame1 row 155 after a
+        // 40px scroll). The natural seam at frame1 row 160 would cut through
+        // text; it must slide up 5 rows so the cut lands on the blank row,
+        // shortening frame0's segment by the same 5 rows (no loss, no dup).
+        // % 11 keeps every row distinct from its 40-rows-later self (40 % 11 = 7,
+        // and no residue pair lands within the static tolerance), so nothing is
+        // misread as static chrome between the two frames.
+        fun cellsAt(global: Int, c: Int): Int =
+            if (global == 195) 10 else 10 + (c % 2) * 100 + (global % 11) * 4
+        val f0 = cellFrame(200, 10) { r, c -> cellsAt(r, c) }
+        val f1 = cellFrame(200, 10) { r, c -> cellsAt(r + 40, c) }
+        val plan = Stitcher.stitchPlan(listOf(f0, f1), minOverlap = 20, tolerance = 0)
+        assertEquals(listOf(CopyRange(0, 0, 195), CopyRange(1, 155, 200)), plan)
+    }
+
     @Test
     fun stitchPlanExcludesStaticChromeFromInteriorFrames() {
         // 5-row sticky header repeated; frames scroll by 10.

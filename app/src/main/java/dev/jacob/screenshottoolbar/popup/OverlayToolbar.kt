@@ -55,6 +55,10 @@ class OverlayToolbar(private val context: Context) {
         val dismiss = {
             if (!removed) {
                 removed = true
+                // Also cancel the auto-dismiss timer: once finalize-on-timeout
+                // exists (below), a stale timer firing after a Crop/Share tap
+                // would re-stitch and delete the file the user just acted on.
+                handler.removeCallbacksAndMessages(null)
                 runCatching { wm.removeView(root) }
             }
         }
@@ -196,7 +200,14 @@ class OverlayToolbar(private val context: Context) {
                 }
             }
         }
-        addButton(android.R.drawable.ic_menu_close_clear_cancel, "Dismiss") { }
+        // During a capture-more session, stitching is lazy (it happens on
+        // Crop/Share via targetUri) — so an explicit Dismiss or the auto-
+        // dismiss timeout MUST finalize first, or every captured frame is
+        // silently dropped and only the original single-screen screenshot
+        // remains on disk.
+        addButton(android.R.drawable.ic_menu_close_clear_cancel, "Dismiss") {
+            if (captureSessionActive) ToolbarAccessibilityService.finalizeStitch()
+        }
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -215,6 +226,9 @@ class OverlayToolbar(private val context: Context) {
             if (uri != null) NotificationPopup.show(context, uri)
             return
         }
-        handler.postDelayed({ dismiss() }, 6_000)
+        handler.postDelayed({
+            if (captureSessionActive) ToolbarAccessibilityService.finalizeStitch()
+            dismiss()
+        }, 6_000)
     }
 }

@@ -69,8 +69,32 @@ class CropActivity : ComponentActivity() {
     private val writeLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        if (result.resultCode == RESULT_OK) pendingOverwrite?.invoke()
+        if (result.resultCode == RESULT_OK) {
+            pendingOverwrite?.invoke()
+        } else {
+            // Without this the tap silently does nothing and the uncropped
+            // original stays on disk looking like a failed crop.
+            Toast.makeText(this, "Overwrite cancelled — screenshot unchanged", Toast.LENGTH_SHORT).show()
+        }
         pendingOverwrite = null
+    }
+    private val deleteLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { /* best-effort: the cropped copy is already saved either way */ }
+
+    /**
+     * Discard the original after a successful crop save (One UI behaviour):
+     * leaving it in Pictures/Screenshots means galleries and share sheets keep
+     * surfacing the uncropped image. Direct delete works for files we own
+     * (stitched captures); SystemUI-owned screenshots need a user grant.
+     */
+    private fun deleteOriginal(uri: Uri) {
+        try {
+            contentResolver.delete(uri, null, null)
+        } catch (e: SecurityException) {
+            val request = MediaStore.createDeleteRequest(contentResolver, listOf(uri))
+            deleteLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -95,7 +119,7 @@ class CropActivity : ComponentActivity() {
                 CropScreen(
                     bitmap = bitmap,
                     result = result,
-                    onSaveCopy = { saveCopy(bitmap, it) },
+                    onSaveCopy = { saveCopy(uri, bitmap, it) },
                     onOverwrite = { overwrite(uri, bitmap, it) },
                     onShare = { shareCropped(bitmap, it) },
                     onShareResult = { r -> shareResult(r.uri) },
@@ -108,7 +132,7 @@ class CropActivity : ComponentActivity() {
     private fun cropped(bitmap: Bitmap, r: ImageRect): Bitmap =
         Bitmap.createBitmap(bitmap, r.x, r.y, r.width, r.height)
 
-    private fun saveCopy(bitmap: Bitmap, r: ImageRect) {
+    private fun saveCopy(originalUri: Uri, bitmap: Bitmap, r: ImageRect) {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "Screenshot_cropped_${System.currentTimeMillis()}.png")
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
@@ -121,12 +145,17 @@ class CropActivity : ComponentActivity() {
             Toast.makeText(this, "Save failed", Toast.LENGTH_SHORT).show()
             return
         }
-        contentResolver.openOutputStream(outUri)?.use { out ->
+        val written = contentResolver.openOutputStream(outUri)?.use { out ->
             cropped(bitmap, r).compress(Bitmap.CompressFormat.PNG, 100, out)
-        }
+        } ?: false
         values.clear()
         values.put(MediaStore.Images.Media.IS_PENDING, 0)
         contentResolver.update(outUri, values, null, null)
+        if (!written) {
+            Toast.makeText(this, "Save failed", Toast.LENGTH_SHORT).show()
+            return
+        }
+        deleteOriginal(originalUri)
         result = SaveResult(outUri, "Saved to Pictures/Cropped")
     }
 
@@ -241,12 +270,16 @@ fun CropScreen(
             fun toBase(screen: Offset): Offset =
                 (screen - pivot - state.pan) / state.zoom + pivot
 
-            // Keep pan within bounds so the image can't be dragged off-screen:
-            // at zoom z the image half-extends z× past the pivot, and the extra
-            // room to pan is (z-1)× the half-container in each axis.
+            // Keep pan within bounds so the image can't be dragged fully
+            // off-screen. When zoomed, allow OVERPAN past the strict fit: with
+            // a hard clamp the image edge pins to the container edge, so an
+            // edge handle only ever sits at the very last touchable pixel and
+            // fingers half-off the canvas never register. The headroom lets an
+            // edge rest comfortably inside the viewport while adjusting it.
             fun clampPan(p: Offset, z: Float): Offset {
-                val maxX = (z - 1f) * containerW / 2f
-                val maxY = (z - 1f) * containerH / 2f
+                val overpan = (z - 1f).coerceAtMost(1f)
+                val maxX = (z - 1f) * containerW / 2f + overpan * containerW * 0.25f
+                val maxY = (z - 1f) * containerH / 2f + overpan * containerH * 0.25f
                 return Offset(p.x.coerceIn(-maxX, maxX), p.y.coerceIn(-maxY, maxY))
             }
 
@@ -258,7 +291,13 @@ fun CropScreen(
                         // landed (in base coords): on a handle → adjust crop;
                         // otherwise → pan/zoom the view.
                         val startBase = toBase(first.position)
-                        val handle = CropMath.hitTest(state.crop, startBase.x, startBase.y, touchRadius)
+                        // Hit radius divided by zoom keeps the grab zone a
+                        // constant ~24dp ON SCREEN. Base-coord radius balloons
+                        // z× when zoomed, letting corner zones shadow the whole
+                        // edge of a narrow long-screenshot.
+                        val handle = CropMath.hitTest(
+                            state.crop, startBase.x, startBase.y, touchRadius / state.zoom,
+                        )
                         if (handle != null) state.userAdjusted = true
                         do {
                             val event = awaitPointerEvent()

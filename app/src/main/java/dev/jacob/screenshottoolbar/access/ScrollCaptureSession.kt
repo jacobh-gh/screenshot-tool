@@ -38,7 +38,12 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
         // the row matcher more rows to lock onto so the seam lands precisely.
         // Costs one extra tap for the same coverage; reliability wins here.
         private const val SCROLL_FRACTION = 0.45f
-        private const val SETTLE_MS = 650L          // wait for scroll + fling to settle
+        private const val SETTLE_MS = 750L          // gesture (600ms) + render settle
+        // Hold the finger still this long before lifting: lift velocity is
+        // then ~zero, so the app adds NO fling and the content tracks the
+        // gesture 1:1 — making the scroll distance known in advance, which
+        // lets the stitcher search only around the expected offset.
+        private const val HOLD_MS = 150L
         // Per-row luminance differs by more than a hair between frames because
         // of sub-pixel text rendering when content shifts, so the tolerance has
         // to be generous; the band match still needs MIN_MATCH_ROWS aligned rows
@@ -59,12 +64,20 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
         // gone rather than always paying a fixed delay.
         private const val CHROME_POLL_MS = 80L
         private const val CHROME_MAX_WAIT_MS = 1200L
+        // The accessibility window list lags the compositor by a few frames
+        // (especially while SystemUI's screenshot chrome animates out), so a
+        // single "clear" sample isn't trustworthy — require this many clear
+        // polls in a row before capturing.
+        private const val CHROME_CLEAN_POLLS = 3
     }
 
     private val handler = Handler(Looper.getMainLooper())
     private val captureExec = Executors.newSingleThreadExecutor()
     private val bitmaps = mutableListOf<Bitmap>()
     private val frames = mutableListOf<Frame>()
+    // Commanded scroll travel (px) preceding frames[1..]; feeds the
+    // stitcher's expected-offset window.
+    private val expectedSteps = mutableListOf<Int>()
     private var lastSavedUri: Uri? = null
 
     /**
@@ -95,31 +108,62 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
         }
     }
 
-    /** Run [action] once nothing of ours/SystemUI's chrome is on screen, or at [deadline]. */
-    private fun whenChromeGone(deadline: Long, action: () -> Unit) {
-        if (!obstructionPresent() || System.currentTimeMillis() >= deadline) {
+    /**
+     * Run [action] once nothing of ours/SystemUI's chrome is on screen for
+     * [CHROME_CLEAN_POLLS] consecutive polls (a streak resets on any
+     * obstruction), or at [deadline]. The streak requirement absorbs the a11y
+     * window list's lag behind what's actually composited.
+     */
+    private fun whenChromeGone(deadline: Long, cleanStreak: Int = 0, action: () -> Unit) {
+        val streak = if (obstructionPresent()) 0 else cleanStreak + 1
+        if (streak >= CHROME_CLEAN_POLLS || System.currentTimeMillis() >= deadline) {
             action()
         } else {
-            handler.postDelayed({ whenChromeGone(deadline, action) }, CHROME_POLL_MS)
+            handler.postDelayed({ whenChromeGone(deadline, streak, action) }, CHROME_POLL_MS)
         }
     }
 
     /** Scroll one partial step, then capture another frame. */
     fun captureMore(onResult: (frameCount: Int, advanced: Boolean) -> Unit) {
-        if (!scrollForward()) {
+        val travel = scrollForward()
+        if (travel == null) {
             onResult(bitmaps.size, false)
             return
         }
         handler.postDelayed({
+            // If the scrollable no longer offers SCROLL_FORWARD, this step hit
+            // the end of content and travelled LESS than commanded. Record 0
+            // (= no expectation) so the stitcher runs a full search instead of
+            // being locked to a window around a travel that didn't happen —
+            // that lock is what duplicated repetitive blocks at the end.
+            val canScrollMore = findScrollableNode()?.actionList?.any {
+                it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id
+            } == true
             capture {
-                // "Advanced" = the screen actually changed. Use exact frame
-                // equality, not the band-match offset: the offset heuristic can
-                // fail to LOCATE the scroll distance even when content clearly
-                // moved, and falsely reporting "reached the end" would stop a
-                // legitimate long capture. Identical signatures = nothing moved.
+                // Record the travel for the frame just captured (no-op if the
+                // capture failed and frames didn't grow).
+                while (expectedSteps.size < frames.size - 1) {
+                    expectedSteps += if (canScrollMore) travel else 0
+                }
+                // "Advanced" = the screen actually changed. Near-equality (not
+                // the band-match offset, which can fail to LOCATE a scroll that
+                // clearly happened): tolerance 2 absorbs capture jitter on an
+                // unmoved screen. A non-advancing frame is dropped entirely —
+                // pixels can't tell "didn't move" from "moved exactly one
+                // period of repetitive content", so it must never reach the
+                // stitcher.
                 val advanced = if (frames.size >= 2) {
-                    !frames[frames.size - 2].rows.contentEquals(frames.last().rows)
+                    val a = frames[frames.size - 2].rows
+                    val b = frames.last().rows
+                    a.size != b.size || a.indices.any { kotlin.math.abs(a[it] - b[it]) > 2 }
                 } else true
+                if (!advanced && bitmaps.size >= 2) {
+                    bitmaps.removeAt(bitmaps.size - 1).recycle()
+                    frames.removeAt(frames.size - 1)
+                    while (expectedSteps.size > frames.size - 1) {
+                        expectedSteps.removeAt(expectedSteps.size - 1)
+                    }
+                }
                 onResult(bitmaps.size, advanced)
             }
         }, SETTLE_MS)
@@ -162,33 +206,53 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
         )
     }
 
-    private fun scrollForward(): Boolean {
-        // Pick the LARGEST scrollable region in the foreground app, not the
-        // first one found: nested-scroll layouts (a comment thread inside a
-        // CoordinatorLayout) often expose a small scrollable container whose
-        // own swipe is consumed by a collapsing header and doesn't move the
-        // list. The biggest scrollable is the actual content list.
-        val node = service.windows
-            .asSequence()
-            .mapNotNull { it.root }
-            .filter { it.packageName != service.packageName && it.packageName != "com.android.systemui" }
-            .flatMap { collectScrollables(it).asSequence() }
-            .maxByOrNull { n -> Rect().also { n.getBoundsInScreen(it) }.let { it.width() * it.height() } }
+    /** Dispatch one fling-free scroll step. Returns the commanded travel in
+     *  px (≈ the resulting content offset, since a held-then-lifted drag
+     *  tracks 1:1 with no momentum), or null if there's nothing to scroll. */
+    /** The LARGEST scrollable region in the foreground app, not the first one
+     *  found: nested-scroll layouts (a comment thread inside a
+     *  CoordinatorLayout) often expose a small scrollable container whose own
+     *  swipe is consumed by a collapsing header and doesn't move the list.
+     *  The biggest scrollable is the actual content list. */
+    private fun findScrollableNode(): AccessibilityNodeInfo? = service.windows
+        .asSequence()
+        .mapNotNull { it.root }
+        .filter { it.packageName != service.packageName && it.packageName != SYSTEMUI }
+        .flatMap { collectScrollables(it).asSequence() }
+        .maxByOrNull { n -> Rect().also { n.getBoundsInScreen(it) }.let { it.width() * it.height() } }
+
+    private fun scrollForward(): Int? {
+        val node = findScrollableNode()
         val bounds = node?.let { Rect().also { r -> it.getBoundsInScreen(r) } }
-        if (bounds == null || bounds.isEmpty) return false
+        if (bounds == null || bounds.isEmpty) return null
         val x = bounds.exactCenterX()
-        // Start near the bottom, end near the top → a long, slow drag the system
-        // reads as a deliberate scroll on every tap (a too-short/too-fast stroke
-        // sometimes registered only on the first tap).
-        val from = bounds.bottom - bounds.height() * 0.08f
-        val to = (from - bounds.height() * SCROLL_FRACTION).coerceAtLeast(bounds.top + 1f)
+        // A drag centred on the scrollable's vertical middle: starting near
+        // the bottom edge lands on bottom nav bars / FABs / the gesture-nav
+        // zone in many apps, which eat the gesture.
+        val travel = bounds.height() * SCROLL_FRACTION
+        val from = (bounds.exactCenterY() + travel / 2f).coerceAtMost(bounds.bottom - 1f)
+        val to = (from - travel).coerceAtLeast(bounds.top + 1f)
         val path = Path().apply { moveTo(x, from); lineTo(x, to) }
-        return service.dispatchGesture(
-            GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, 450))
-                .build(),
-            null, null,
+        // Two-part stroke: drag, then hold still before lifting. Lifting
+        // mid-motion is read as a flick and the app adds unpredictable fling
+        // momentum; a held lift keeps the scroll equal to the finger travel.
+        val move = GestureDescription.StrokeDescription(path, 0, 450, true)
+        val dispatched = service.dispatchGesture(
+            GestureDescription.Builder().addStroke(move).build(),
+            object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    val holdPath = Path().apply { moveTo(x, to); lineTo(x, to - 1f) }
+                    service.dispatchGesture(
+                        GestureDescription.Builder()
+                            .addStroke(move.continueStroke(holdPath, 0, HOLD_MS, false))
+                            .build(),
+                        null, null,
+                    )
+                }
+            },
+            handler,
         )
+        return if (dispatched) (from - to).toInt() else null
     }
 
     private fun collectScrollables(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
@@ -208,6 +272,7 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
         bitmaps.forEach { it.recycle() }
         bitmaps.clear()
         frames.clear()
+        expectedSteps.clear()
     }
 
     /**
@@ -238,6 +303,7 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
             minOverlap = MIN_MATCH_ROWS,
             tolerance = ROW_TOLERANCE,
             minBottomChrome = gestureBar,
+            expectedOffsets = expectedSteps.toList(),
         )
         // Stitcher.stitchPlan stops at the first non-advancing frame. If the
         // band match couldn't find an overlap for a frame that we KNOW came
@@ -250,6 +316,8 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
             Log.w(TAG, "overlap match failed for all ${bitmaps.size} frames; using fallback concat")
             return fallbackConcatPlan()
         }
+        Log.d(TAG, "stitch plan (${frames.size} frames): " +
+            plan.joinToString { "f${it.frameIndex}[${it.srcTop}..${it.srcBottom}]" })
         return plan
     }
 
@@ -305,21 +373,30 @@ class ScrollCaptureSession(private val service: AccessibilityService) {
     }
 }
 
-/** Reduce a bitmap to one luminance value per row (sampled across the width). */
+/**
+ * Reduce a bitmap to per-row luminance (for overlap matching) PLUS the raw
+ * per-cell sample grid it's averaged from. Keeping the grid lets the stitcher
+ * spot floating overlays (input bars, FABs) whose cells stay screen-static
+ * while content scrolls past — invisible in the row averages.
+ */
 private fun Bitmap.toFrame(): Frame {
     val step = (width / 64).coerceAtLeast(1)
+    val cols = (width + step - 1) / step
     val rows = IntArray(height)
+    val cells = IntArray(height * cols)
     for (y in 0 until height) {
         var sum = 0L
-        var n = 0
         var x = 0
+        var c = 0
         while (x < width) {
             val p = getPixel(x, y)
-            sum += (((p shr 16) and 0xFF) * 30 + ((p shr 8) and 0xFF) * 59 + (p and 0xFF) * 11) / 100
-            n++
+            val lum = (((p shr 16) and 0xFF) * 30 + ((p shr 8) and 0xFF) * 59 + (p and 0xFF) * 11) / 100
+            cells[y * cols + c] = lum
+            sum += lum
+            c++
             x += step
         }
-        rows[y] = (sum / n).toInt()
+        rows[y] = (sum / cols).toInt()
     }
-    return Frame(rows, height)
+    return Frame(rows, height, cells, cols)
 }
